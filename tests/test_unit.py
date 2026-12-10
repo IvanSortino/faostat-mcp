@@ -10,6 +10,7 @@ Tests cover:
 
 import base64
 import json
+import os
 import pathlib
 import tempfile
 import time
@@ -852,10 +853,14 @@ async def test_faostat_get_codes_caches_result():
 # faostat_get_rankings — response_format parameter
 # ---------------------------------------------------------------------------
 
+_QCL_DIM_PARAMS = {"area": "List1Codes", "element": "List2Codes", "item": "List3Codes", "year": "List4Codes"}
+
+
 async def test_faostat_get_rankings_compact_format():
     """faostat_get_rankings supports compact format."""
-    rankings = [{"Area": "China", "Value": "136M", "Rank": 1}]
-    with patch("faostat_mcp.server.faostat_post", return_value=rankings):
+    rankings = [{"Area": "China", "Value": 136e6}]
+    with patch("faostat_mcp.server.faostat_post", return_value=rankings), \
+         patch("faostat_mcp.server._dim_params", AsyncMock(return_value=_QCL_DIM_PARAMS)):
         result = json.loads(await faostat_get_rankings(
             domain_code="QCL", element_code="5510",
             item_code="15", year="2022", response_format="compact"
@@ -954,8 +959,30 @@ class TestHybridCaching(unittest.TestCase):
         with patch.object(cache, 'get_redis_cache', return_value=None):
             cache.set_redis_cache("faostat_list_groups", {"lang": "en"}, {"result": "data"})
             mock_redis.setex.assert_called_once()
-            call_args = mock_redis.setex.call_args[0]
-            assert "mcp:cache:user1:faostat_list_groups" in call_args[0]
+            key = mock_redis.setex.call_args[0][0]
+            assert key.startswith(f"mcp:cache:{cache._redis_user}:faostat_list_groups:")
+            assert "user1" not in key  # the token never appears in a Redis key
+
+    @patch("faostat_mcp.client.time.time")
+    def test_size_cap_without_token(self, mock_time):
+        """The size cap applies when user_token is empty (the default when logged in via keychain)."""
+        mock_time.return_value = 1000.0
+        cache = HybridCaching(max_mem_cache_size=2, user_token="")
+        for i in range(5):
+            cache.set_mem_cache("tool", {"i": i}, i)
+        assert len(HybridCaching.user_caches[""]) == 2
+
+    @patch("faostat_mcp.client.time.time")
+    def test_eviction_skips_stale_heap_entries(self, mock_time):
+        """A hit leaves a stale heap entry; evicting must not KeyError on it later."""
+        mock_time.return_value = 1000.0
+        cache = HybridCaching(max_mem_cache_size=1, user_token="tok")
+        cache.set_mem_cache("t", {"k": "A"}, 1)
+        mock_time.return_value = 1001.0
+        cache.get_mem_cache("t", {"k": "A"})
+        cache.set_mem_cache("t", {"k": "B"}, 2)
+        cache.set_mem_cache("t", {"k": "C"}, 3)
+        assert list(HybridCaching.user_caches["tok"].values())[0][1] == 3
 
     def test_get_redis_cache_hit(self):
         """Verify redis retrieves data, refreshes TTL, and decodes JSON."""
@@ -1050,12 +1077,11 @@ class TestFallback(unittest.IsolatedAsyncioTestCase):
 # _get_redis_connector method — Redis connection logic
 # ---------------------------------------------------------------------------
 
+@patch.dict("os.environ", {"REDIS_HOST_IP_ADDRESS": "127.0.0.1"})
 class TestRedisConnector(unittest.TestCase):
     @patch("faostat_mcp.client.redis.from_url")
-    @patch("faostat_mcp.client.os.getenv")
-    def test_connector_success(self, mock_getenv, mock_redis_from_url):
-        """Test successful Redis connection and ping."""
-        mock_getenv.side_effect = lambda k, d=None: "127.0.0.1" if k == "REDIS_HOST_IP_ADDRESS" else d
+    def test_connector_success(self, mock_redis_from_url):
+        """Test successful Redis connection and ping, with bounded socket timeouts."""
         mock_conn = MagicMock()
         mock_conn.ping.return_value = True
         mock_redis_from_url.return_value = mock_conn
@@ -1063,6 +1089,15 @@ class TestRedisConnector(unittest.TestCase):
         assert result == mock_conn
         mock_redis_from_url.assert_called_once()
         mock_conn.ping.assert_called_once()
+        kwargs = mock_redis_from_url.call_args.kwargs
+        assert kwargs["socket_connect_timeout"] and kwargs["socket_timeout"]
+
+    @patch("faostat_mcp.client.redis.from_url")
+    def test_connector_not_used_when_unconfigured(self, mock_redis_from_url):
+        """Redis is opt-in: without REDIS_HOST_IP_ADDRESS nothing is contacted."""
+        with patch.dict("os.environ", {"REDIS_HOST_IP_ADDRESS": ""}):
+            assert _get_redis_connector() is None
+        mock_redis_from_url.assert_not_called()
 
     @patch("faostat_mcp.client.redis.from_url")
     def test_connector_ping_failure(self, mock_redis_from_url):
@@ -1087,11 +1122,10 @@ class TestRedisConnector(unittest.TestCase):
         result = _get_redis_connector()
         assert result is None
 
+    @patch.dict("os.environ", {"REDIS_PASSWORD": "wrong_pass"})
     @patch("faostat_mcp.client.redis.from_url")
-    @patch("faostat_mcp.client.os.getenv")
-    def test_connector_authentication_failure(self, mock_getenv, mock_redis_from_url):
+    def test_connector_authentication_failure(self, mock_redis_from_url):
         """Test behavior when credentials (password/username) are wrong."""
-        mock_getenv.side_effect = lambda k, d=None: "wrong_pass" if k == "REDIS_PASSWORD" else d
         mock_conn = MagicMock()
         mock_conn.ping.side_effect = redis.AuthenticationError("Invalid password")
         mock_redis_from_url.return_value = mock_conn
@@ -1277,22 +1311,19 @@ async def test_search_codes_cache_hit_bypasses_api(mock_cache):
 # ---------------------------------------------------------------------------
 
 
-def test_disk_cache_stores_and_retrieves():
+# tmp_path, not TemporaryDirectory: the open SQLite file can't be deleted on Windows.
+def test_disk_cache_stores_and_retrieves(tmp_path):
     """DiskCache stores a value and retrieves it before expiry."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cache = DiskCache(db_path=pathlib.Path(tmpdir) / "test.db", ttl=60)
-        cache.set("key1", {"answer": 42})
-        result = cache.get("key1")
-    assert result == {"answer": 42}
+    cache = DiskCache(db_path=tmp_path / "test.db", ttl=60)
+    cache.set("key1", {"answer": 42})
+    assert cache.get("key1") == {"answer": 42}
 
 
-def test_disk_cache_expires_entries():
+def test_disk_cache_expires_entries(tmp_path):
     """DiskCache returns None for entries past their TTL."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cache = DiskCache(db_path=pathlib.Path(tmpdir) / "test.db", ttl=-1)  # already expired
-        cache.set("key1", {"answer": 42})
-        result = cache.get("key1")
-    assert result is None
+    cache = DiskCache(db_path=tmp_path / "test.db", ttl=-1)  # already expired
+    cache.set("key1", {"answer": 42})
+    assert cache.get("key1") is None
 
 
 @patch.dict("os.environ", {"FAOSTAT_DISK_CACHE": "false"})
@@ -1395,9 +1426,194 @@ async def test_definition_compact_default_and_case_insensitive_suggestions():
 
 async def test_rankings_cache_preserves_requested_format():
     rows = [{"Area": "Kenya", "Value": 42}]
-    with patch("faostat_mcp.server.faostat_post", return_value=rows) as post:
+    with patch("faostat_mcp.server.faostat_post", return_value=rows) as post, \
+         patch("faostat_mcp.server._dim_params", AsyncMock(return_value=_QCL_DIM_PARAMS)):
         default = json.loads(await faostat_get_rankings("QCL", "5510", "15", "2023"))
         csv = await faostat_get_rankings("QCL", "5510", "15", "2023", response_format="csv")
     assert post.call_count == 1
-    assert default["rows"] == [["Kenya", 42]]
-    assert csv == "Area,Value\nKenya,42\n"
+    assert default["rows"] == [["Kenya", 42, 1]]
+    assert csv == "Area,Value,Ranking\nKenya,42,1\n"
+
+
+# ---------------------------------------------------------------------------
+# Credential storage (keychain first) and 1-hour token renewal
+# ---------------------------------------------------------------------------
+
+class _FakeKeyring:
+    def __init__(self, fail: bool = False):
+        self.store, self.fail = {}, fail
+
+    def get_password(self, service, key):
+        if self.fail:
+            raise RuntimeError("no keychain")
+        return self.store.get((service, key))
+
+    def set_password(self, service, key, value):
+        if self.fail:
+            raise RuntimeError("no keychain")
+        self.store[(service, key)] = value
+
+
+@pytest.fixture
+def cred_file(tmp_path, monkeypatch):
+    path = tmp_path / "credentials.json"
+    monkeypatch.setattr(client_module, "_CREDENTIALS_FILE", path)
+    return path
+
+
+def test_credentials_saved_to_keychain_without_plaintext_file(cred_file, monkeypatch):
+    kr = _FakeKeyring()
+    monkeypatch.setattr(client_module, "keyring", kr)
+    cred_file.write_text('{"username": "old", "password": "old"}')
+
+    assert _save_credentials_to_storage("u@fao.org", "pw") == "system keychain"
+    assert kr.store[("faostat-mcp", "password")] == "pw"
+    assert not cred_file.exists()
+    assert _load_credentials_from_storage() == ("u@fao.org", "pw")
+
+
+def test_credentials_fall_back_to_file_without_keychain(cred_file, monkeypatch):
+    monkeypatch.setattr(client_module, "keyring", _FakeKeyring(fail=True))
+
+    assert _save_credentials_to_storage("u@fao.org", "pw") == str(cred_file)
+    if os.name != "nt":  # Windows has no POSIX file modes; the code skips chmod there
+        assert cred_file.stat().st_mode & 0o777 == 0o600
+    assert _load_credentials_from_storage() == ("u@fao.org", "pw")
+
+
+def test_plaintext_file_migrates_into_keychain(cred_file, monkeypatch):
+    kr = _FakeKeyring()
+    monkeypatch.setattr(client_module, "keyring", kr)
+    cred_file.write_text('{"username": "u@fao.org", "password": "pw"}')
+
+    assert _load_credentials_from_storage() == ("u@fao.org", "pw")
+    assert kr.store[("faostat-mcp", "username")] == "u@fao.org"
+    assert not cred_file.exists()
+
+
+@respx.mock
+async def test_token_renewed_after_expires_in_even_without_jwt_exp(monkeypatch):
+    """A token with no decodable exp is still renewed once ExpiresIn (1 h) has elapsed."""
+    login = respx.post(_AUTH_URL).mock(side_effect=[
+        httpx.Response(200, json=_make_auth_response("opaque-1")),
+        httpx.Response(200, json=_make_auth_response("opaque-2")),
+    ])
+    tm = TokenManager(base_url=_BASE_URL, username="u@fao.org", password="pw")
+    now = time.time()
+    monkeypatch.setattr(client_module.time, "time", lambda: now)
+    assert await tm.get_token() == "opaque-1"
+    assert await tm.get_token() == "opaque-1"  # still valid: no extra login
+
+    monkeypatch.setattr(client_module.time, "time", lambda: now + 3600 - 30)  # inside 60 s buffer
+    assert await tm.get_token() == "opaque-2"
+    assert login.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# API parity, Lane B (IMPLEMENTATION.md T1–T7)
+# ---------------------------------------------------------------------------
+
+import faostat_mcp.server as srv
+
+
+async def test_list_updates_parses_csv_and_caches():
+    text = '"Date_Update","Update_Type","Note"\n"2025-12-31","full",""\n'
+    with patch("faostat_mcp.server.faostat_get", return_value={"status": 200, "text": text}) as get:
+        first = json.loads(await srv.faostat_list_updates("QCL"))
+        assert json.loads(await srv.faostat_list_updates("QCL")) == first
+    get.assert_called_once_with("/en/updates/QCL/", params={"output_type": "csv"})
+    assert first == {"data": [{"Date_Update": "2025-12-31", "Update_Type": "full", "Note": ""}]}
+    with patch("faostat_mcp.server.faostat_get", side_effect=FAOSTATRateLimitError("429")):
+        assert json.loads(await srv.faostat_list_updates("RL"))["error"] == "FAOSTATRateLimitError"
+
+
+async def test_get_data_forwards_dimension_filters_and_isolates_cache():
+    with patch("faostat_mcp.server.faostat_get", return_value=[{"v": 1}]) as get:
+        await srv.faostat_get_data("TM", filters={"reporterarea": "2"})
+        await srv.faostat_get_data("TM", filters={"reporterarea": "3"})
+        await srv.faostat_get_data("TM", filters={"reporterarea": "2"})  # cache hit
+    data_calls = [c for c in get.call_args_list if c.args[0].startswith("/en/data/")]
+    assert len(data_calls) == 2
+    assert data_calls[0].kwargs["params"]["reporterarea"] == "2"
+
+
+async def test_get_data_server_csv_returns_raw_text():
+    with patch("faostat_mcp.server.faostat_get", return_value={"status": 200, "text": "a,b\n1,2\n"}) as get:
+        assert await srv.faostat_get_data("QCL", response_format="server_csv") == "a,b\n1,2\n"
+    assert get.call_args.kwargs["params"]["output_type"] == "csv"
+
+
+async def test_datasize_uses_data_no_records():
+    size = {"data": [{"NoRecords": 340}]}
+    with patch("faostat_mcp.server.faostat_get", return_value=size) as get:
+        out = json.loads(await srv.faostat_get_datasize("TM", year="2020", null_values=True,
+                                                         filters={"reporterarea": "2"}))
+    assert out == size
+    call = get.call_args
+    assert call.args[0] == "/en/data/TM/"
+    assert call.kwargs["params"] == {"no_records": True, "null_values": True,
+                                     "reporterarea": "2", "year": "2020"}
+
+
+async def test_dimensions_full_and_report_code():
+    with patch("faostat_mcp.server.faostat_get", return_value={"data": []}) as get:
+        await srv.faostat_get_dimensions("QCL")
+        await srv.faostat_get_dimensions("QCL", full=True, report_code="R1")
+    assert get.call_args_list[0].kwargs["params"] == {}
+    assert get.call_args_list[1].kwargs["params"] == {"full": True, "report_code": "R1"}
+
+
+async def test_codes_filters_bypass_full_code_table():
+    with patch("faostat_mcp.server.faostat_get", return_value={"data": [{"code": "4"}]}) as get:
+        await srv.faostat_get_codes("area", "QCL", show_lists=False, whitelist="4")
+        assert get.call_args.kwargs["params"] == {"show_lists": False, "whitelist": "4"}
+        assert caching_manager.get_data("_code_table", {"dimension_id": "area", "domain_code": "QCL", "lang": "en"}) is None
+        await srv.faostat_get_codes("area", "QCL")  # unfiltered → _code_table, no params
+        assert get.call_args.kwargs == {}
+
+
+async def test_rankings_sends_list_codes_form_and_ranks_locally():
+    rows = {"data": [{"Area": "A", "Value": 5.0}, {"Area": "B", "Value": 9.0},
+                     {"Area": "C"}, {"Area": "D", "Value": 1.0}]}
+    with patch("faostat_mcp.server.faostat_post", return_value=rows) as post, \
+         patch("faostat_mcp.server._dim_params", AsyncMock(return_value=_QCL_DIM_PARAMS)):
+        desc = json.loads(await srv.faostat_get_rankings("QCL", "5510", "15", "2020", limit=2,
+                                                          response_format="objects"))
+        asc = json.loads(await srv.faostat_get_rankings("QCL", "5510", "15", "2020", rank_type="asc",
+                                                         limit=0, response_format="objects"))
+    assert post.call_count == 1  # rank_type/limit reuse the cached rows
+    assert post.call_args.kwargs["data"] == {"domain_codes": "QCL", "List1Codes": "5000>", "List2Codes": "5510",
+                                             "List3Codes": "15", "List4Codes": "2020", "limit": 1000}
+    assert [(r["Area"], r["Ranking"]) for r in desc] == [("B", 1), ("A", 2)]
+    assert [r["Area"] for r in asc] == ["D", "A", "B"]  # no-Value row dropped
+    err = json.loads(await srv.faostat_get_rankings("QCL", "5510", "15", "2020", rank_type="up"))
+    assert err["error"] == "ValueError"
+
+
+async def test_rankings_needs_area_element_item_year():
+    with patch("faostat_mcp.server._dim_params", AsyncMock(return_value={"area": "List1Codes"})):
+        err = json.loads(await srv.faostat_get_rankings("XX", "1", "2", "2020"))
+    assert err["error"] == "ValueError" and "element" in err["message"]
+
+
+def test_5xx_raises_retryable_server_error():
+    resp = httpx.Response(500, text="Please add at least one filter.", request=httpx.Request("GET", "http://x"))
+    with pytest.raises(FAOSTATServerError, match="at least one filter"):
+        client_module._raise_for_status(resp)
+    state = MagicMock()
+    state.outcome.exception.return_value = FAOSTATServerError("500")
+    assert client_module._retry_on_transient(state)
+
+
+async def test_discovery_filters():
+    with patch("faostat_mcp.server.faostat_get", return_value={"data": []}) as get:
+        await srv.faostat_list_groups(whitelist="Q")
+        assert get.call_args.kwargs["params"] == {"whitelist": "Q"}
+        await srv.faostat_list_domains("Q", blacklist="QV")
+        assert get.call_args.kwargs["params"] == {"blacklist": "QV"}
+        await srv.faostat_groups_and_domains(section="browse")
+        assert get.call_args.kwargs["params"] == {"section": "browse"}
+        await srv.faostat_groups_and_domains()
+        assert get.call_args.kwargs["params"] == {}
+    err = json.loads(await srv.faostat_groups_and_domains(section="nope"))
+    assert err["error"] == "ValueError"

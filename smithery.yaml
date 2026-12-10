@@ -2,7 +2,7 @@ name: faostat-mcp
 description: >-
   Query the UN FAO FAOSTAT database — crop production, trade, food security,
   emissions, and more for 245 countries — from any MCP-compatible AI assistant.
-  23 tools covering every FAOSTAT endpoint with 3-tier caching (memory, disk,
+  24 tools covering every FAOSTAT endpoint with 3-tier caching (memory, disk,
   Redis) and automatic token management.
 categories:
   - Data & Analytics

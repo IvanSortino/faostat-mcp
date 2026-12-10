@@ -19,6 +19,7 @@ import json
 import hashlib
 
 import httpx
+import keyring
 from dotenv import load_dotenv
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = os.getenv("FAOSTAT_BASE_URL", "https://faostatservices.fao.org/api/v1")
 DEFAULT_LANG = os.getenv("FAOSTAT_DEFAULT_LANG", "en")
+DEFAULT_DATASOURCE = os.getenv("FAOSTAT_DATASOURCE", "").strip()
 
 _DEFAULT_PARAMS = {"caching": "true"}
 
@@ -136,31 +138,32 @@ class DiskCache:
 # Hybrid caching management
 # ---------------------------------------------------------------------------
 
+_REDIS_TIMEOUT = 2.0  # seconds; an unreachable Redis must not stall startup or every tool call
+
+
 def _get_redis_connector() -> redis.Redis | None:
-    """Redis connection management."""
+    """Connect to Redis when REDIS_HOST_IP_ADDRESS is set; None (disk + memory cache only) otherwise."""
+    ip_address = os.getenv("REDIS_HOST_IP_ADDRESS")
+    if not ip_address:
+        return None  # Redis is opt-in: never probe localhost on its own
+    port = os.getenv("REDIS_HOST_PORT_NUMBER", "6379")
+    data_base = os.getenv("REDIS_DATABASE", "0")
     try:
-        ip_address = os.getenv("REDIS_HOST_IP_ADDRESS", "localhost")
-        port = os.getenv("REDIS_HOST_PORT_NUMBER", "6379")
-        data_base = os.getenv("REDIS_DATABASE", "0")
-        username = os.getenv("REDIS_USERNAME", None)
-        password = os.getenv("REDIS_PASSWORD", None)
         redis_conn = redis.from_url(
             f"redis://{ip_address}:{port}/{data_base}",
-            username=username,
-            password=password, 
-            decode_responses=True
-            )
+            username=os.getenv("REDIS_USERNAME") or None,
+            password=os.getenv("REDIS_PASSWORD") or None,
+            decode_responses=True,
+            socket_connect_timeout=_REDIS_TIMEOUT,
+            socket_timeout=_REDIS_TIMEOUT,
+        )
         if not redis_conn.ping():
-            raise Exception("The Redis server instance seems to be down!")
-        logger.info("Successfully initialize the redis caching!")
+            raise redis.ConnectionError("PING was not answered")
+        logger.info("Redis cache enabled at %s:%s/%s", ip_address, port, data_base)
         return redis_conn
-    except (redis.ConnectionError ,redis.AuthenticationError) as error_msg:
-        logger.warning(
-            f"Unable to initialize the redis caching due to {type(error_msg).__name__} : {str(error_msg)}!")
-        return None
-    except Exception as error_msg:
-        logger.warning(
-            f"An unpexctedt error occurs. {type(error_msg).__name__} : {str(error_msg)}!")
+    except Exception as exc:
+        logger.error("Redis cache disabled — %s:%s/%s: %s: %s (falling back to disk + memory cache)",
+                     ip_address, port, data_base, type(exc).__name__, exc)
         return None
     
 
@@ -188,6 +191,8 @@ class HybridCaching:
         self.MAX_CACHE_SIZE = max_mem_cache_size
         # Get FAOSTAT token from the env
         self.user_token = user_token
+        # Redis keys carry a digest, never the token itself (keys are visible to anyone with Redis access)
+        self._redis_user = hashlib.sha256((user_token or "").encode()).hexdigest()[:16]
         # Initialise redis connection to handle large scale distributed caching
         self.redis_conn = redis_conn
         # Initialise SQLite disk cache for cross-session persistence
@@ -265,12 +270,12 @@ class HybridCaching:
         if self.redis_conn and not self.get_redis_cache(tool_name, args):
             try:
                 self.redis_conn.setex(
-                    f"mcp:cache:{self.user_token}:{tool_name}:{args_hash}", 
-                    self.REDIS_CACHE_TTL, 
+                    f"mcp:cache:{self._redis_user}:{tool_name}:{args_hash}",
+                    self.REDIS_CACHE_TTL,
                     json.dumps(data)
                     )
                 return False
-            except (redis.RedisError, json.JSONDecodeError) as error_msg:
+            except (redis.RedisError, TypeError, ValueError) as error_msg:  # json.dumps raises TypeError/ValueError
                 logger.error(f"Unable to set redis cache due to {type(error_msg).__name__} : {str(error_msg)}!")
                 return True
         return True
@@ -279,7 +284,7 @@ class HybridCaching:
         """Retrieve redis cache if it exists and hasn't expired."""
         args_hash = HybridCaching.__create_cache_key(args)
         if self.redis_conn:
-            cache_key = f"mcp:cache:{self.user_token}:{tool_name}:{args_hash}"
+            cache_key = f"mcp:cache:{self._redis_user}:{tool_name}:{args_hash}"
             try:
                 pipe = self.redis_conn.pipeline()
                 pipe.get(cache_key)
@@ -292,33 +297,26 @@ class HybridCaching:
         return None
 
     def __remove_expired_mem_cache(self):
-        """Search and remove expired cache to free up memory."""
-        oldest_expiry = HybridCaching.min_heap_ttl[0][0] if HybridCaching.min_heap_ttl else None
-        while oldest_expiry:
-            if not (time.time() > oldest_expiry):
-                break
-            # Remove expired cache ttl from the heap
-            oldest_expiry, oldest_user_token, oldest_cache_key = heapq.heappop(HybridCaching.min_heap_ttl)
-            if HybridCaching.user_caches[oldest_user_token][oldest_cache_key]:
-                # Verify if the cache ttl has not been changed by a previous cache hit
-                if HybridCaching.user_caches[oldest_user_token][oldest_cache_key][0] == oldest_expiry:
-                    # Remove expired element from the memory cache
-                    del HybridCaching.user_caches[oldest_user_token][oldest_cache_key]
-                    if not len(HybridCaching.user_caches[oldest_user_token]):
-                        del HybridCaching.user_caches[oldest_user_token]
-            oldest_expiry = HybridCaching.min_heap_ttl[0][0] if HybridCaching.min_heap_ttl else None
-        
-        # Prevent cache to grow indefinitely by constraining its size
-        oldest_user_token = HybridCaching.min_heap_ttl[0][1] if HybridCaching.min_heap_ttl else None
-        while oldest_user_token:
-            if len(HybridCaching.user_caches[oldest_user_token]) <= self.MAX_CACHE_SIZE:
-                break
-            oldest_expiry, oldest_user_token, oldest_cache_key = heapq.heappop(HybridCaching.min_heap_ttl)
-            if HybridCaching.user_caches[oldest_user_token][oldest_cache_key]:
-                del HybridCaching.user_caches[oldest_user_token][oldest_cache_key]
-                if not len(HybridCaching.user_caches[oldest_user_token]):
-                        del HybridCaching.user_caches[oldest_user_token]
-            oldest_user_token = HybridCaching.min_heap_ttl[0][1] if HybridCaching.min_heap_ttl else None
+        """Remove expired entries, then the oldest ones while this user's cache is over MAX_CACHE_SIZE.
+
+        The heap holds one entry per set/hit, so entries can be stale (key already evicted, or its
+        expiry pushed back by a later hit): those are skipped, never looked up blindly.
+        """
+        heap, caches = HybridCaching.min_heap_ttl, HybridCaching.user_caches
+
+        def drop(expiry, token, key):
+            entry = caches.get(token, {}).get(key)
+            if entry is None or entry[0] != expiry:
+                return  # stale heap entry
+            del caches[token][key]
+            if not caches[token]:
+                del caches[token]
+
+        now = time.time()
+        while heap and heap[0][0] < now:
+            drop(*heapq.heappop(heap))
+        while heap and len(caches.get(self.user_token, {})) > self.MAX_CACHE_SIZE:
+            drop(*heapq.heappop(heap))
 
     @staticmethod
     def __create_cache_key(args: dict) -> str:
@@ -347,7 +345,14 @@ def _is_token_expired(token: str, buffer_seconds: int = 60) -> bool:
 
 
 class TokenManager:
-    """Manages JWT tokens with automatic refresh via the FAOSTAT /auth/login endpoint."""
+    """Manages JWT tokens with automatic refresh via the FAOSTAT /auth/login endpoint.
+
+    Note: /auth/login returns a Cognito RefreshToken, which is captured for
+    inspection, but faostatservices.fao.org/api/v1 exposes no /auth/refresh
+    route (CloudFront rejects unauthenticated non-login paths and /auth/login
+    requires username + password). Token renewal therefore re-authenticates
+    via /auth/login.
+    """
 
     def __init__(
         self,
@@ -355,16 +360,29 @@ class TokenManager:
         token: str = "",
         username: str = "",
         password: str = "",
+        refresh_token: str = "",
     ):
         self._base_url = base_url.rstrip("/")
         self._token = token
         self._username = username
         self._password = password
+        self._refresh_token = refresh_token
+        self._expires_at = 0.0  # from /auth/login ExpiresIn; 0 = unknown, rely on JWT exp
         self._lock = asyncio.Lock()
 
     @property
     def has_credentials(self) -> bool:
         return bool(self._username and self._password)
+
+    @property
+    def refresh_token(self) -> str:
+        """Most recent RefreshToken returned by /auth/login, if any."""
+        return self._refresh_token
+
+    def _token_valid(self) -> bool:
+        if not self._token or _is_token_expired(self._token):
+            return False
+        return not self._expires_at or time.time() < self._expires_at - 60
 
     async def _login(self) -> str:
         """POST credentials to /auth/login to obtain a fresh access token."""
@@ -384,15 +402,19 @@ class TokenManager:
                 )
             resp.raise_for_status()
             data = resp.json()
-            access_token = data["AuthenticationResult"]["AccessToken"]
-            expires_in = data["AuthenticationResult"].get("ExpiresIn", "?")
+            auth_result = data["AuthenticationResult"]
+            access_token = auth_result["AccessToken"]
+            if auth_result.get("RefreshToken"):
+                self._refresh_token = auth_result["RefreshToken"]
+            expires_in = auth_result.get("ExpiresIn")
+            self._expires_at = time.time() + float(expires_in) if expires_in else 0.0
             logger.info("Login successful — new token expires in %s seconds.", expires_in)
             return access_token
 
     async def get_token(self) -> str:
         """Return a valid token, refreshing automatically if needed."""
         # Fast path: token is still valid
-        if self._token and not _is_token_expired(self._token):
+        if self._token_valid():
             return self._token
 
         # No credentials — can't auto-refresh
@@ -413,7 +435,7 @@ class TokenManager:
         # Acquire lock to avoid concurrent refresh attempts
         async with self._lock:
             # Double-check after acquiring lock
-            if self._token and not _is_token_expired(self._token):
+            if self._token_valid():
                 return self._token
             self._token = await self._login()
             return self._token
@@ -436,50 +458,62 @@ class TokenManager:
 # ---------------------------------------------------------------------------
 
 _CREDENTIALS_FILE = pathlib.Path.home() / ".config" / "faostat-mcp" / "credentials.json"
+_KEYRING_SERVICE = "faostat-mcp"
 
 
 def _load_credentials_from_storage() -> tuple[str, str]:
     """Return (username, password) from keyring or config file, or ('', '')."""
-    # 1. Try system keychain (macOS Keychain, Windows Credential Manager)
+    # 1. System keychain (macOS Keychain, Windows Credential Manager, Secret Service)
     try:
-        import keyring  # optional dependency: pip install faostat-mcp[keyring]
-        u = keyring.get_password("faostat-mcp", "username") or ""
-        p = keyring.get_password("faostat-mcp", "password") or ""
+        u = keyring.get_password(_KEYRING_SERVICE, "username") or ""
+        p = keyring.get_password(_KEYRING_SERVICE, "password") or ""
         if u and p:
             return u, p
     except Exception:
         pass
-    # 2. Fall back to config file (~/.config/faostat-mcp/credentials.json)
+    # 2. Fallback file (~/.config/faostat-mcp/credentials.json), used only without a keychain
     if _CREDENTIALS_FILE.exists():
         try:
-            data = _json.loads(_CREDENTIALS_FILE.read_text())
-            return data.get("username", ""), data.get("password", "")
+            data = _json.loads(_CREDENTIALS_FILE.read_text(encoding="utf-8-sig"))
+            u, p = data.get("username", ""), data.get("password", "")
         except Exception:
-            pass
+            return "", ""
+        if u and p:
+            _save_credentials_to_storage(u, p)  # migrate the plaintext file into the keychain
+        return u, p
     return "", ""
 
 
 def _save_credentials_to_storage(username: str, password: str) -> str:
-    """Store credentials in keyring (if available) and config file (mode 600).
+    """Store credentials in the system keychain; fall back to a mode-600 file without one.
 
     Returns a human-readable description of where the credentials were saved.
     """
-    saved = []
     try:
-        import keyring
-        keyring.set_password("faostat-mcp", "username", username)
-        keyring.set_password("faostat-mcp", "password", password)
-        saved.append("system keychain")
-    except Exception:
-        pass
-    # Always write config file as a reliable fallback
+        keyring.set_password(_KEYRING_SERVICE, "username", username)
+        keyring.set_password(_KEYRING_SERVICE, "password", password)
+        _CREDENTIALS_FILE.unlink(missing_ok=True)  # no plaintext copy once the keychain has it
+        return "system keychain"
+    except Exception as exc:
+        logger.warning("Keychain unavailable (%s) — saving credentials to %s", exc, _CREDENTIALS_FILE)
     _CREDENTIALS_FILE.parent.mkdir(parents=True, exist_ok=True)
     _CREDENTIALS_FILE.write_text(
-        _json.dumps({"username": username, "password": password})
+        _json.dumps({"username": username, "password": password}),
+        encoding="utf-8",
     )
-    _CREDENTIALS_FILE.chmod(0o600)  # owner read/write only
-    saved.append(str(_CREDENTIALS_FILE))
-    return " and ".join(saved)
+    if os.name != "nt":
+        _CREDENTIALS_FILE.chmod(0o600)  # owner read/write only
+    return str(_CREDENTIALS_FILE)
+
+
+def _delete_credentials_from_storage() -> None:
+    """Remove stored credentials from the keychain and the fallback file."""
+    for key in ("username", "password"):
+        try:
+            keyring.delete_password(_KEYRING_SERVICE, key)
+        except Exception:
+            pass  # not stored, or no keychain
+    _CREDENTIALS_FILE.unlink(missing_ok=True)
 
 
 def _reset_token_manager() -> None:
@@ -560,6 +594,8 @@ def _raise_for_status(response: httpx.Response) -> None:
         )
     if response.status_code == 429:
         raise FAOSTATRateLimitError(f"429 Rate limit exceeded.{detail}")
+    if response.status_code >= 500:
+        raise FAOSTATServerError(f"{response.status_code} FAOSTAT server error.{detail}")
     response.raise_for_status()
 
 
@@ -568,11 +604,30 @@ def _retry_on_transient(retry_state) -> bool:
     exc = retry_state.outcome.exception()
     if exc is None:
         return False
-    if isinstance(exc, httpx.TransportError):
+    if isinstance(exc, (httpx.TransportError, FAOSTATServerError)):
         return True
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500:
         return True
     return False
+
+
+def _build_params(
+    params: dict[str, Any] | None = None,
+    datasource: str | None = None,
+) -> dict[str, Any]:
+    """Merge default query params with per-call params and optional datasource."""
+    merged: dict[str, Any] = dict(_DEFAULT_PARAMS)
+    if params:
+        merged.update(params)
+
+    explicit_ds = datasource.strip() if isinstance(datasource, str) else ""
+    if explicit_ds:
+        merged["datasource"] = explicit_ds
+    elif "datasource" not in merged:
+        env_ds = os.getenv("FAOSTAT_DATASOURCE", DEFAULT_DATASOURCE).strip()
+        if env_ds:
+            merged["datasource"] = env_ds
+    return merged
 
 
 @retry(
@@ -581,24 +636,28 @@ def _retry_on_transient(retry_state) -> bool:
     retry=_retry_on_transient,
     reraise=True,
 )
-async def faostat_get(path: str, params: dict[str, Any] | None = None) -> Any:
+async def faostat_get(
+    path: str,
+    params: dict[str, Any] | None = None,
+    datasource: str | None = None,
+) -> Any:
     """Rate-limited GET request to the FAOSTAT API."""
     await _throttle()
     tm = _get_token_manager()
+    merged_params = _build_params(params, datasource)
     async with httpx.AsyncClient(
         base_url=BASE_URL.rstrip("/"),
         headers=await get_headers(),
-        params=_DEFAULT_PARAMS,
         timeout=60.0,
     ) as client:
-        response = await client.get(path, params=params)
+        response = await client.get(path, params=merged_params)
         # Auto-refresh on 401/403 and retry once. The API answers 403
         # "Authentication Failed" for a revoked token that is not yet expired.
         if response.status_code in (401, 403) and tm.has_credentials:
             logger.info("Got %s — refreshing token and retrying …", response.status_code)
             await tm.force_refresh()
             response = await client.get(
-                path, params=params, headers=await get_headers(),
+                path, params=merged_params, headers=await get_headers(),
             )
         _raise_for_status(response)
         if not response.content:
@@ -606,7 +665,8 @@ async def faostat_get(path: str, params: dict[str, Any] | None = None) -> Any:
         try:
             return response.json()
         except ValueError:
-            logger.warning("Non-JSON response from GET %s: %.500s", path, response.text)
+            if merged_params.get("output_type") != "csv":  # CSV was asked for
+                logger.warning("Non-JSON response from GET %s: %.500s", path, response.text)
             return {"status": response.status_code, "text": response.text}
 
 
@@ -616,24 +676,30 @@ async def faostat_get(path: str, params: dict[str, Any] | None = None) -> Any:
     retry=_retry_on_transient,
     reraise=True,
 )
-async def faostat_post(path: str, json: Any = None, params: dict[str, Any] | None = None) -> Any:
-    """Rate-limited POST request to the FAOSTAT API."""
+async def faostat_post(
+    path: str,
+    json: Any = None,
+    params: dict[str, Any] | None = None,
+    datasource: str | None = None,
+    data: dict[str, Any] | None = None,
+) -> Any:
+    """Rate-limited POST request to the FAOSTAT API. data= sends a form body (rankings)."""
     await _throttle()
     tm = _get_token_manager()
+    merged_params = _build_params(params, datasource)
     async with httpx.AsyncClient(
         base_url=BASE_URL.rstrip("/"),
         headers=await get_headers(),
-        params=_DEFAULT_PARAMS,
         timeout=60.0,
     ) as client:
-        response = await client.post(path, json=json, params=params)
+        response = await client.post(path, json=json, data=data, params=merged_params)
         # Auto-refresh on 401/403 and retry once. The API answers 403
         # "Authentication Failed" for a revoked token that is not yet expired.
         if response.status_code in (401, 403) and tm.has_credentials:
             logger.info("Got %s — refreshing token and retrying …", response.status_code)
             await tm.force_refresh()
             response = await client.post(
-                path, json=json, params=params, headers=await get_headers(),
+                path, json=json, data=data, params=merged_params, headers=await get_headers(),
             )
         _raise_for_status(response)
         if not response.content:

@@ -49,7 +49,7 @@ The [Model Context Protocol](https://modelcontextprotocol.io) is an open standar
 
 ## Features
 
-- **23 MCP tools** covering every FAOSTAT endpoint (data, metadata, rankings, bulk downloads, reports)
+- **24 MCP tools** covering every FAOSTAT endpoint (data, metadata, rankings, bulk downloads, reports)
 - **245 countries and territories** across dozens of domains: crops, livestock, trade, food security, emissions, forestry, fisheries, and more
 - Built-in **rate limiting** (2 req/s) — safe for the FAOSTAT production API out of the box
 - **Auto-retry** with exponential backoff on transient network errors
@@ -88,6 +88,29 @@ cd faostat-mcp
 pip install -e .
 ```
 
+### `fs` command line (CLI + MCP in one tool)
+
+```bash
+# macOS / Linux
+./install.sh        # venv in ~/.local/share/fs-cli, links `fs` onto PATH, registers `fs mcp` with Claude Code / Desktop
+```
+
+```powershell
+# Windows (PowerShell)
+.\install.ps1       # venv in %LOCALAPPDATA%\fs-cli, puts fs.exe on user PATH, registers `fs mcp` with Claude Code / Desktop
+```
+
+```bash
+fs login            # username + password → system keychain; the 1-hour token then renews automatically
+fs doctor           # checks tool, keychain, login, API and MCP setup; every problem shows its fix
+fs search-codes QCL area kenya
+fs get-data QCL --area 114 --item 15 --element 2510 --year 2023 --response-format csv
+fs --help           # every MCP tool is also a command (faostat_get_data → fs get-data)
+```
+
+`fs mcp` runs the MCP server on stdio; `fs mcp install [--agent claude-code|claude-desktop]` (re)registers it.
+`FS_MCP_AGENTS=none ./install.sh` (or `$env:FS_MCP_AGENTS="none"; .\install.ps1` on Windows) installs the CLI only. `fs logout` removes the stored credentials.
+
 ### Configure credentials
 
 **Easiest — use the `faostat_setup` tool (no config files needed):**
@@ -95,7 +118,7 @@ pip install -e .
 Once the server is running and connected to your AI client, ask your assistant:
 > "Call faostat_setup with my FAOSTAT username and password."
 
-The tool validates your credentials against the API, then stores them securely in your system keychain (macOS/Windows) or `~/.config/faostat-mcp/credentials.json` (Linux/Docker). All subsequent sessions authenticate automatically — no env vars or `.env` file required.
+The tool validates your credentials against the API, then stores them in your system keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service). Only when no keychain is available (e.g. Docker) does it fall back to `~/.config/faostat-mcp/credentials.json` (mode 600); an existing plaintext file is moved into the keychain on the next start. The access token (valid 1 hour) is renewed automatically 60 s before it expires — no env vars or `.env` file required.
 
 **Alternative — environment variables (CI/CD, Docker, advanced):**
 
@@ -129,7 +152,7 @@ Then set `REDIS_HOST_IP_ADDRESS`, `REDIS_HOST_PORT_NUMBER`, and `REDIS_DATABASE`
 mcp dev faostat_mcp/server.py
 ```
 
-Opens a browser UI at `http://localhost:5173` where you can browse and test all 23 tools interactively.
+Opens a browser UI at `http://localhost:5173` where you can browse and test all 24 tools interactively.
 
 ### Production mode (stdio transport, for Claude Desktop)
 
@@ -264,6 +287,7 @@ Your AI assistant will automatically:
 | `faostat_get_report_headers` | Report column headers |
 | `faostat_list_bulk_downloads` | Bulk download file listing |
 | `faostat_list_documents` | Related documents |
+| `faostat_list_updates` | Domain update history |
 
 ### Authentication
 
