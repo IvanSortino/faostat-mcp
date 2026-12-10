@@ -1401,3 +1401,76 @@ async def test_rankings_cache_preserves_requested_format():
     assert post.call_count == 1
     assert default["rows"] == [["Kenya", 42]]
     assert csv == "Area,Value\nKenya,42\n"
+
+
+# ---------------------------------------------------------------------------
+# Credential storage (keychain first) and 1-hour token renewal
+# ---------------------------------------------------------------------------
+
+class _FakeKeyring:
+    def __init__(self, fail: bool = False):
+        self.store, self.fail = {}, fail
+
+    def get_password(self, service, key):
+        if self.fail:
+            raise RuntimeError("no keychain")
+        return self.store.get((service, key))
+
+    def set_password(self, service, key, value):
+        if self.fail:
+            raise RuntimeError("no keychain")
+        self.store[(service, key)] = value
+
+
+@pytest.fixture
+def cred_file(tmp_path, monkeypatch):
+    path = tmp_path / "credentials.json"
+    monkeypatch.setattr(client_module, "_CREDENTIALS_FILE", path)
+    return path
+
+
+def test_credentials_saved_to_keychain_without_plaintext_file(cred_file, monkeypatch):
+    kr = _FakeKeyring()
+    monkeypatch.setattr(client_module, "keyring", kr)
+    cred_file.write_text('{"username": "old", "password": "old"}')
+
+    assert _save_credentials_to_storage("u@fao.org", "pw") == "system keychain"
+    assert kr.store[("faostat-mcp", "password")] == "pw"
+    assert not cred_file.exists()
+    assert _load_credentials_from_storage() == ("u@fao.org", "pw")
+
+
+def test_credentials_fall_back_to_file_without_keychain(cred_file, monkeypatch):
+    monkeypatch.setattr(client_module, "keyring", _FakeKeyring(fail=True))
+
+    assert _save_credentials_to_storage("u@fao.org", "pw") == str(cred_file)
+    assert cred_file.stat().st_mode & 0o777 == 0o600
+    assert _load_credentials_from_storage() == ("u@fao.org", "pw")
+
+
+def test_plaintext_file_migrates_into_keychain(cred_file, monkeypatch):
+    kr = _FakeKeyring()
+    monkeypatch.setattr(client_module, "keyring", kr)
+    cred_file.write_text('{"username": "u@fao.org", "password": "pw"}')
+
+    assert _load_credentials_from_storage() == ("u@fao.org", "pw")
+    assert kr.store[("faostat-mcp", "username")] == "u@fao.org"
+    assert not cred_file.exists()
+
+
+@respx.mock
+async def test_token_renewed_after_expires_in_even_without_jwt_exp(monkeypatch):
+    """A token with no decodable exp is still renewed once ExpiresIn (1 h) has elapsed."""
+    login = respx.post(_AUTH_URL).mock(side_effect=[
+        httpx.Response(200, json=_make_auth_response("opaque-1")),
+        httpx.Response(200, json=_make_auth_response("opaque-2")),
+    ])
+    tm = TokenManager(base_url=_BASE_URL, username="u@fao.org", password="pw")
+    now = time.time()
+    monkeypatch.setattr(client_module.time, "time", lambda: now)
+    assert await tm.get_token() == "opaque-1"
+    assert await tm.get_token() == "opaque-1"  # still valid: no extra login
+
+    monkeypatch.setattr(client_module.time, "time", lambda: now + 3600 - 30)  # inside 60 s buffer
+    assert await tm.get_token() == "opaque-2"
+    assert login.call_count == 2

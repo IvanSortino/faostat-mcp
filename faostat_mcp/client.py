@@ -19,6 +19,7 @@ import json
 import hashlib
 
 import httpx
+import keyring
 from dotenv import load_dotenv
 from tenacity import retry, stop_after_attempt, wait_exponential
 
@@ -360,11 +361,17 @@ class TokenManager:
         self._token = token
         self._username = username
         self._password = password
+        self._expires_at = 0.0  # from /auth/login ExpiresIn; 0 = unknown, rely on JWT exp
         self._lock = asyncio.Lock()
 
     @property
     def has_credentials(self) -> bool:
         return bool(self._username and self._password)
+
+    def _token_valid(self) -> bool:
+        if not self._token or _is_token_expired(self._token):
+            return False
+        return not self._expires_at or time.time() < self._expires_at - 60
 
     async def _login(self) -> str:
         """POST credentials to /auth/login to obtain a fresh access token."""
@@ -385,14 +392,15 @@ class TokenManager:
             resp.raise_for_status()
             data = resp.json()
             access_token = data["AuthenticationResult"]["AccessToken"]
-            expires_in = data["AuthenticationResult"].get("ExpiresIn", "?")
+            expires_in = data["AuthenticationResult"].get("ExpiresIn")
+            self._expires_at = time.time() + float(expires_in) if expires_in else 0.0
             logger.info("Login successful — new token expires in %s seconds.", expires_in)
             return access_token
 
     async def get_token(self) -> str:
         """Return a valid token, refreshing automatically if needed."""
         # Fast path: token is still valid
-        if self._token and not _is_token_expired(self._token):
+        if self._token_valid():
             return self._token
 
         # No credentials — can't auto-refresh
@@ -413,7 +421,7 @@ class TokenManager:
         # Acquire lock to avoid concurrent refresh attempts
         async with self._lock:
             # Double-check after acquiring lock
-            if self._token and not _is_token_expired(self._token):
+            if self._token_valid():
                 return self._token
             self._token = await self._login()
             return self._token
@@ -436,50 +444,60 @@ class TokenManager:
 # ---------------------------------------------------------------------------
 
 _CREDENTIALS_FILE = pathlib.Path.home() / ".config" / "faostat-mcp" / "credentials.json"
+_KEYRING_SERVICE = "faostat-mcp"
 
 
 def _load_credentials_from_storage() -> tuple[str, str]:
     """Return (username, password) from keyring or config file, or ('', '')."""
-    # 1. Try system keychain (macOS Keychain, Windows Credential Manager)
+    # 1. System keychain (macOS Keychain, Windows Credential Manager, Secret Service)
     try:
-        import keyring  # optional dependency: pip install faostat-mcp[keyring]
-        u = keyring.get_password("faostat-mcp", "username") or ""
-        p = keyring.get_password("faostat-mcp", "password") or ""
+        u = keyring.get_password(_KEYRING_SERVICE, "username") or ""
+        p = keyring.get_password(_KEYRING_SERVICE, "password") or ""
         if u and p:
             return u, p
     except Exception:
         pass
-    # 2. Fall back to config file (~/.config/faostat-mcp/credentials.json)
+    # 2. Fallback file (~/.config/faostat-mcp/credentials.json), used only without a keychain
     if _CREDENTIALS_FILE.exists():
         try:
             data = _json.loads(_CREDENTIALS_FILE.read_text())
-            return data.get("username", ""), data.get("password", "")
+            u, p = data.get("username", ""), data.get("password", "")
         except Exception:
-            pass
+            return "", ""
+        if u and p:
+            _save_credentials_to_storage(u, p)  # migrate the plaintext file into the keychain
+        return u, p
     return "", ""
 
 
 def _save_credentials_to_storage(username: str, password: str) -> str:
-    """Store credentials in keyring (if available) and config file (mode 600).
+    """Store credentials in the system keychain; fall back to a mode-600 file without one.
 
     Returns a human-readable description of where the credentials were saved.
     """
-    saved = []
     try:
-        import keyring
-        keyring.set_password("faostat-mcp", "username", username)
-        keyring.set_password("faostat-mcp", "password", password)
-        saved.append("system keychain")
-    except Exception:
-        pass
-    # Always write config file as a reliable fallback
+        keyring.set_password(_KEYRING_SERVICE, "username", username)
+        keyring.set_password(_KEYRING_SERVICE, "password", password)
+        _CREDENTIALS_FILE.unlink(missing_ok=True)  # no plaintext copy once the keychain has it
+        return "system keychain"
+    except Exception as exc:
+        logger.warning("Keychain unavailable (%s) — saving credentials to %s", exc, _CREDENTIALS_FILE)
     _CREDENTIALS_FILE.parent.mkdir(parents=True, exist_ok=True)
     _CREDENTIALS_FILE.write_text(
         _json.dumps({"username": username, "password": password})
     )
     _CREDENTIALS_FILE.chmod(0o600)  # owner read/write only
-    saved.append(str(_CREDENTIALS_FILE))
-    return " and ".join(saved)
+    return str(_CREDENTIALS_FILE)
+
+
+def _delete_credentials_from_storage() -> None:
+    """Remove stored credentials from the keychain and the fallback file."""
+    for key in ("username", "password"):
+        try:
+            keyring.delete_password(_KEYRING_SERVICE, key)
+        except Exception:
+            pass  # not stored, or no keychain
+    _CREDENTIALS_FILE.unlink(missing_ok=True)
 
 
 def _reset_token_manager() -> None:

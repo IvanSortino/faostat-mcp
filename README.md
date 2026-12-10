@@ -88,6 +88,20 @@ cd faostat-mcp
 pip install -e .
 ```
 
+### `fs` command line (CLI + MCP in one tool)
+
+```bash
+./install.sh        # venv in ~/.local/share/fs-cli, links `fs` onto PATH, registers `fs mcp` with Claude Code / Desktop
+fs login            # username + password → system keychain; the 1-hour token then renews automatically
+fs doctor           # checks tool, keychain, login, API and MCP setup; every problem shows its fix
+fs search-codes QCL area kenya
+fs get-data QCL --area 114 --item 15 --element 2510 --year 2023 --response-format csv
+fs --help           # every MCP tool is also a command (faostat_get_data → fs get-data)
+```
+
+`fs mcp` runs the MCP server on stdio; `fs mcp install [--agent claude-code|claude-desktop]` (re)registers it.
+`FS_MCP_AGENTS=none ./install.sh` installs the CLI only. `fs logout` removes the stored credentials.
+
 ### Configure credentials
 
 **Easiest — use the `faostat_setup` tool (no config files needed):**
@@ -95,7 +109,7 @@ pip install -e .
 Once the server is running and connected to your AI client, ask your assistant:
 > "Call faostat_setup with my FAOSTAT username and password."
 
-The tool validates your credentials against the API, then stores them securely in your system keychain (macOS/Windows) or `~/.config/faostat-mcp/credentials.json` (Linux/Docker). All subsequent sessions authenticate automatically — no env vars or `.env` file required.
+The tool validates your credentials against the API, then stores them in your system keychain (macOS Keychain, Windows Credential Manager, Linux Secret Service). Only when no keychain is available (e.g. Docker) does it fall back to `~/.config/faostat-mcp/credentials.json` (mode 600); an existing plaintext file is moved into the keychain on the next start. The access token (valid 1 hour) is renewed automatically 60 s before it expires — no env vars or `.env` file required.
 
 **Alternative — environment variables (CI/CD, Docker, advanced):**
 

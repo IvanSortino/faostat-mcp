@@ -209,7 +209,7 @@ async def faostat_refresh_token() -> str:
 
 @_tool()
 async def faostat_setup(username: str, password: str) -> str:
-    """Validate and persist FAOSTAT credentials for automatic authentication across sessions. username is the account email. Saves to the system keychain when available and ~/.config/faostat-mcp/credentials.json (mode 600)."""
+    """Validate and persist FAOSTAT credentials for automatic authentication across sessions. username is the account email. Saves to the system keychain; only without one, to ~/.config/faostat-mcp/credentials.json (mode 600). The 1-hour token then renews automatically."""
     try:
         # Validate credentials by attempting a real login before storing anything
         tm = TokenManager(

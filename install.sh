@@ -1,0 +1,141 @@
+#!/bin/sh
+# Install the `fs` FAOSTAT CLI (with its MCP server) on macOS or Linux.
+#   ./install.sh
+# Python venv: $FS_HOME/venv (default ~/.local/share/fs-cli/venv).
+# Link dir: $FS_INSTALL_DIR, else the first writable of /opt/homebrew/bin, /usr/local/bin, ~/.local/bin.
+# AI agents: FS_MCP_AGENTS=none (CLI only), claude-code,claude-desktop, or all detected (default).
+# NO_COLOR=1 disables colours. pip output goes to a log, shown only when a step fails.
+set -eu
+cd "$(dirname "$0")"
+
+# ── output helpers ────────────────────────────────────────────────────────────
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  TTY=1 B=$(printf '\033[1m') D=$(printf '\033[2m') G=$(printf '\033[32m') Y=$(printf '\033[33m') R=$(printf '\033[31m') X=$(printf '\033[0m')
+else
+  TTY='' B='' D='' G='' Y='' R='' X=''
+fi
+log="${TMPDIR:-/tmp}/fs-install.$$.log"
+: >"$log"
+start=$(date +%s)
+
+tilde() { case "$1" in "$HOME"/*) printf '~%s' "${1#"$HOME"}" ;; *) printf '%s' "$1" ;; esac; }
+clear_line() { if [ -n "$TTY" ]; then printf '\r\033[K'; fi; }
+row() { clear_line; printf '  %s %-15s %s\n' "$1" "$2" "$3"; }
+pending() { if [ -n "$TTY" ]; then printf '  %s…%s %-15s %s%s%s' "$D" "$X" "$1" "$D" "${2:-}" "$X"; fi; }
+ok() { row "${G}✓${X}" "$1" "$2"; }
+warn() { row "${Y}!${X}" "$1" "$2"; }
+skip() { row "${D}–${X}" "$1" "${D}$2${X}"; }
+die() { # label, what failed, how to fix
+  row "${R}✗${X}" "$1" "${R}$2${X}" >&2
+  if [ -s "$log" ]; then
+    printf '\n  %sLast lines of %s:%s\n' "$D" "$log" "$X" >&2
+    tail -n 15 "$log" | sed 's/^/    /' >&2
+  fi
+  printf '\n  %s%s%s\n\n' "$B" "$3" "$X" >&2
+  exit 1
+}
+run() { "$@" >>"$log" 2>&1; } # quiet, logged
+
+printf '\n  %sfs%s %s· FAOSTAT CLI + MCP installer%s\n\n' "$B" "$X" "$D" "$X"
+
+# ── 1. Python ─────────────────────────────────────────────────────────────────
+python="${PYTHON:-python3}"
+command -v "$python" >/dev/null 2>&1 ||
+  die "Python" "$python not found" "Install Python 3.10+ (https://www.python.org/downloads/), or set PYTHON=/path/to/python3"
+pyver=$("$python" -c 'import platform; print(platform.python_version())')
+"$python" -c 'import sys; sys.exit(sys.version_info < (3, 10))' ||
+  die "Python" "$pyver is too old (needs 3.10+)" "Install Python 3.10+, or set PYTHON=/path/to/python3.10+"
+ok "Python" "$pyver  ${D}$(tilde "$(command -v "$python")")${X}"
+
+# ── 2. Virtualenv ─────────────────────────────────────────────────────────────
+home="${FS_HOME:-$HOME/.local/share/fs-cli}"
+venv="$home/venv"
+if [ -x "$venv/bin/python" ]; then
+  ok "Virtualenv" "$(tilde "$venv")  ${D}reused${X}"
+else
+  pending "Virtualenv" "creating…"
+  run "$python" -m venv "$venv" || die "Virtualenv" "could not create $(tilde "$venv")" "Check the error above; on Debian/Ubuntu: sudo apt install python3-venv"
+  ok "Virtualenv" "$(tilde "$venv")  ${D}created${X}"
+fi
+
+# ── 3. Dependencies + fs itself ───────────────────────────────────────────────
+t=$(date +%s)
+pending "Dependencies" "pip install, can take a minute…"
+run "$venv/bin/python" -m pip install --upgrade pip &&
+  run "$venv/bin/python" -m pip install . ||
+  die "Dependencies" "pip install failed" "Fix the error above (network / proxy?), then re-run ./install.sh"
+ok "Dependencies" "installed  ${D}$(($(date +%s) - t))s${X}"
+
+pending "fs" "building this checkout…"
+run "$venv/bin/python" -m pip install --no-deps --force-reinstall . || # picks up this checkout even at the same version
+  die "fs" "build failed" "Fix the error above, then re-run ./install.sh"
+version=$("$venv/bin/fs" --version 2>>"$log") || die "fs" "installed but does not run" "Re-run ./install.sh; if it persists, delete $(tilde "$home") and retry"
+ok "fs" "${version#fs }  ${D}from $(basename "$PWD")/ ($(git rev-parse --short HEAD 2>/dev/null || echo checkout))${X}"
+
+# ── 4. Command on PATH ────────────────────────────────────────────────────────
+dest="${FS_INSTALL_DIR:-}"
+if [ -z "$dest" ]; then
+  for d in /opt/homebrew/bin /usr/local/bin "$HOME/.local/bin"; do
+    if [ -d "$d" ] && [ -w "$d" ]; then dest="$d"; break; fi
+  done
+  dest="${dest:-$HOME/.local/bin}"
+fi
+if [ -e "$dest/fs" ] && [ ! -L "$dest/fs" ]; then
+  die "Command" "$(tilde "$dest/fs") exists and is not an fs link" "Remove it, or install elsewhere: FS_INSTALL_DIR=~/.local/bin ./install.sh"
+fi
+mkdir -p "$dest"
+ln -sfn "$venv/bin/fs" "$dest/fs"
+ok "Command" "$(tilde "$dest/fs")"
+
+restart_shell=''
+case ":$PATH:" in
+  *":$dest:"*) ok "PATH" "$(tilde "$dest")  ${D}already on PATH${X}" ;;
+  *)
+    line="export PATH=\"$dest:\$PATH\" # added by fs install"
+    case "$(basename "${SHELL:-sh}")" in
+      zsh) rc="$HOME/.zshrc" ;;
+      bash) if [ "$(uname)" = Darwin ]; then rc="$HOME/.bash_profile"; else rc="$HOME/.bashrc"; fi ;;
+      fish) rc="$HOME/.config/fish/config.fish"; line="fish_add_path \"$dest\" # added by fs install" ;;
+      *) rc="$HOME/.profile" ;;
+    esac
+    if ! grep -qsF "$line" "$rc"; then
+      mkdir -p "$(dirname "$rc")"
+      printf '\n%s\n' "$line" >>"$rc"
+      warn "PATH" "added $(tilde "$dest") to $(tilde "$rc")"
+    else
+      warn "PATH" "$(tilde "$dest") is in $(tilde "$rc"), not in this shell yet"
+    fi
+    restart_shell=1
+    ;;
+esac
+
+# ── 5. MCP agents ─────────────────────────────────────────────────────────────
+agents="${FS_MCP_AGENTS:-all}"
+if [ "$agents" = none ]; then
+  skip "MCP agents" "skipped (FS_MCP_AGENTS=none)"
+else
+  pending "MCP agents" "registering…"
+  errs="$log.mcp"
+  out=$("$dest/fs" mcp install --agent "$agents" --command "$dest/fs" 2>"$errs") || true
+  clear_line
+  printf '%s\n' "$out" | while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    case "${l#*: }" in
+      "none found"*) skip "${l%%: *}" "${l#*: }" ;;
+      *) ok "${l%%: *}" "${l#*: }" ;;
+    esac
+  done
+  while IFS= read -r l; do
+    if [ -n "$l" ]; then warn "${l%%: *}" "${l#*: }  ${D}→ fs mcp install --agent ${l%%: *}${X}"; fi
+  done <"$errs"
+  rm -f "$errs"
+fi
+
+# ── done ──────────────────────────────────────────────────────────────────────
+rm -f "$log"
+printf '\n  %sDone in %ss.%s\n\n  Next\n' "$G" "$(($(date +%s) - start))" "$X"
+if [ -n "$restart_shell" ]; then
+  printf '    %-11s %s\n' "" "${Y}open a new terminal first${X} (or: export PATH=\"$dest:\$PATH\")"
+fi
+printf '    %s%-11s%s %s\n' "$B" "fs login" "$X" "save your FAOSTAT username and password in the keychain"
+printf '    %s%-11s%s %s\n\n' "$B" "fs doctor" "$X" "check credentials, connection and MCP setup"

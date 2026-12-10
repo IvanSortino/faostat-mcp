@@ -42,6 +42,7 @@ dependencies = [
     "tenacity>=8.2,<10",
     "redis>=7.3.0,<9",
     "hiredis>=3.3.1,<4",
+    "keyring>=25.0",
 ]
 
 [project.urls]
@@ -53,6 +54,7 @@ Changelog = "https://github.com/berba-q/faostat-mcp/blob/main/CHANGELOG.md"
 
 [project.scripts]
 faostat-mcp = "faostat_mcp.server:main"
+fs = "faostat_mcp.cli:main"
 
 [project.optional-dependencies]
 dev = [
@@ -60,7 +62,7 @@ dev = [
     "pytest-asyncio>=0.23",
     "respx>=0.21",
 ]
-keyring = ["keyring>=25.0"]
+keyring = []  # kept so `pip install faostat-mcp[keyring]` still works; keyring is now core
 
 [tool.setuptools.dynamic]
 version = {attr = "faostat_mcp.__version__"}
