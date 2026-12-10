@@ -594,13 +594,15 @@ def _raise_for_status(response: httpx.Response) -> None:
         raise FAOSTATRateLimitError(f"429 Rate limit exceeded.{detail}")
     response.raise_for_status()
 
+    if response.status_code >= 500:
+        raise FAOSTATServerError(f"{response.status_code} FAOSTAT server error.{detail}")
 
 def _retry_on_transient(retry_state) -> bool:
     """Retry on transport errors and 5xx server errors."""
     exc = retry_state.outcome.exception()
     if exc is None:
         return False
-    if isinstance(exc, httpx.TransportError):
+    if isinstance(exc, (httpx.TransportError, FAOSTATServerError)):
         return True
     if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500:
         return True
@@ -661,7 +663,8 @@ async def faostat_get(
         try:
             return response.json()
         except ValueError:
-            logger.warning("Non-JSON response from GET %s: %.500s", path, response.text)
+            if merged_params.get("output_type") != "csv":  # CSV was asked for
+                logger.warning("Non-JSON response from GET %s: %.500s", path, response.text)
             return {"status": response.status_code, "text": response.text}
 
 
@@ -677,7 +680,8 @@ async def faostat_post(
     params: dict[str, Any] | None = None,
     datasource: str | None = None,
 ) -> Any:
-    """Rate-limited POST request to the FAOSTAT API."""
+    """Rate-limited POST request to the FAOSTAT API. data= sends a form body (rankings)."""
+    data: dict[str, Any] | None = None,
     await _throttle()
     tm = _get_token_manager()
     merged_params = _build_params(params, datasource)
@@ -686,14 +690,14 @@ async def faostat_post(
         headers=await get_headers(),
         timeout=60.0,
     ) as client:
-        response = await client.post(path, json=json, params=merged_params)
+        response = await client.post(path, json=json, data=data, params=merged_params)
         # Auto-refresh on 401/403 and retry once. The API answers 403
         # "Authentication Failed" for a revoked token that is not yet expired.
         if response.status_code in (401, 403) and tm.has_credentials:
             logger.info("Got %s — refreshing token and retrying …", response.status_code)
             await tm.force_refresh()
             response = await client.post(
-                path, json=json, params=merged_params, headers=await get_headers(),
+                path, json=json, data=data, params=merged_params, headers=await get_headers(),
             )
         _raise_for_status(response)
         if not response.content:

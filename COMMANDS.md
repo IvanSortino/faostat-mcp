@@ -59,7 +59,7 @@ Claude Code gets a user-scope server (`claude mcp add -s user`); Claude Desktop 
 | `fs list-groups` | top-level groups (Production, Trade, Food Security, …) |
 | `fs groups-and-domains` | full tree of groups and their domains |
 | `fs list-domains GROUP_CODE` | domains (datasets) in a group, e.g. `fs list-domains Q` |
-| `fs get-dimensions DOMAIN_CODE [--full]` | the filters a domain has (area, element, item, year, …); `--full` adds each one's `ListNCodes` name for `--list-codes` |
+| `fs get-dimensions DOMAIN_CODE [--full]` | the filters a domain has (area, element, item, year, …); `--full` adds subdimensions and coding systems |
 | `fs search-codes DOMAIN_CODE DIMENSION_ID QUERY [--limit 25]` | find filter codes by name; says whether the match is unique |
 | `fs get-codes DIMENSION_ID DOMAIN_CODE [--limit 0]` | all filter codes of a dimension (`0` = all). Note the order: dimension first. |
 | `fs resolve-name KIND NAME` | find a definition by name when the domain is unknown; `KIND`: `region`, `country`, `indicator` |
@@ -80,11 +80,12 @@ fs resolve-name country "Côte d'Ivoire"
 | `--area`, `--element`, `--item`, `--year` | filter codes; several values comma-separated (`--area 114,79 --year 2022,2023`) |
 | `--area-cs`, `--element-cs`, `--item-cs`, `--year-cs` | coding system of the codes, passed to the API. Codes are still validated against FAOSTAT's own codes, so e.g. `--area KEN --area-cs ISO3` is currently rejected. |
 | `--limit N` | rows returned (default 50; `0` = all) |
-| `--response-format` | `compact` (default), `objects` or `csv` |
+| `--response-format` | `compact` (default), `objects`, `csv`, or `server_csv` (FAOSTAT's own CSV, unchanged; ignores `--limit`/`--fields`) |
 | `--fields A,B,C` | keep only these columns (e.g. `Area,Year,Value,Unit`) |
 | `--show-codes` / `--no-show-codes` | add code columns (default off) |
 | `--show-unit` / `--no-show-unit` | unit column (default on) |
 | `--show-flags` / `--no-show-flags` | flag columns (default off) |
+| `--filters JSON` | other dimensions by id, e.g. `--filters '{"reporterarea": "2", "partnerarea": "231"}'` for TM (ids from `get-dimensions`) |
 | `--null-values` / `--no-null-values` | include empty values (default off) |
 | `--lang` | `en` (default), `fr`, `es`, … |
 
@@ -101,8 +102,8 @@ fs get-data QCL --area 114,79 --item 15 --element 2510 --year 2022,2023 \
 
 | Command | What it does |
 |---|---|
-| `fs get-datasize DOMAIN_CODE [filters]` | number of rows a query would return; same filters as `get-data`. The FAOSTAT datasize endpoint answered HTTP 500 on 2026-12-10. |
-| `fs get-rankings DOMAIN_CODE ELEMENT_CODE ITEM_CODE YEAR [--limit 10] [--response-format compact\|objects\|csv]` | countries ranked by item/element/year; `ELEMENT_CODE` is a display code (QCL Production `5510`). The FAOSTAT rankings endpoint answered HTTP 500 on 2026-12-10. |
+| `fs get-datasize DOMAIN_CODE [filters]` | number of rows a query would return; same filters as `get-data` (at least one); counted with `/data?no_records=true` |
+| `fs get-rankings DOMAIN_CODE ELEMENT_CODE ITEM_CODE YEAR [--limit 10] [--rank-type DESC\|ASC] [--area 5000>] [--response-format compact\|objects\|csv]` | countries ranked by item/element/year; `ELEMENT_CODE` is a display code (QCL Production `5510`); `--area 5100>` ranks within Africa |
 | `fs list-bulk-downloads DOMAIN_CODE` | full-domain ZIP/CSV archives |
 
 ## Definitions and metadata

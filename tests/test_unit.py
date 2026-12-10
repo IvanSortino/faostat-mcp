@@ -852,10 +852,14 @@ async def test_faostat_get_codes_caches_result():
 # faostat_get_rankings — response_format parameter
 # ---------------------------------------------------------------------------
 
+_QCL_DIM_PARAMS = {"area": "List1Codes", "element": "List2Codes", "item": "List3Codes", "year": "List4Codes"}
+
+
 async def test_faostat_get_rankings_compact_format():
     """faostat_get_rankings supports compact format."""
-    rankings = [{"Area": "China", "Value": "136M", "Rank": 1}]
-    with patch("faostat_mcp.server.faostat_post", return_value=rankings):
+    rankings = [{"Area": "China", "Value": 136e6}]
+    with patch("faostat_mcp.server.faostat_post", return_value=rankings), \
+         patch("faostat_mcp.server._dim_params", AsyncMock(return_value=_QCL_DIM_PARAMS)):
         result = json.loads(await faostat_get_rankings(
             domain_code="QCL", element_code="5510",
             item_code="15", year="2022", response_format="compact"
@@ -1424,12 +1428,13 @@ async def test_definition_compact_default_and_case_insensitive_suggestions():
 
 async def test_rankings_cache_preserves_requested_format():
     rows = [{"Area": "Kenya", "Value": 42}]
-    with patch("faostat_mcp.server.faostat_post", return_value=rows) as post:
+    with patch("faostat_mcp.server.faostat_post", return_value=rows) as post, \
+         patch("faostat_mcp.server._dim_params", AsyncMock(return_value=_QCL_DIM_PARAMS)):
         default = json.loads(await faostat_get_rankings("QCL", "5510", "15", "2023"))
         csv = await faostat_get_rankings("QCL", "5510", "15", "2023", response_format="csv")
     assert post.call_count == 1
-    assert default["rows"] == [["Kenya", 42]]
-    assert csv == "Area,Value\nKenya,42\n"
+    assert default["rows"] == [["Kenya", 42, 1]]
+    assert csv == "Area,Value,Ranking\nKenya,42,1\n"
 
 
 # ---------------------------------------------------------------------------
@@ -1512,25 +1517,25 @@ async def test_token_renewed_after_expires_in_even_without_jwt_exp(monkeypatch):
 import faostat_mcp.server as srv
 
 
-async def test_list_updates_calls_endpoint_and_caches():
-    rows = {"data": [{"DomainCode": "QCL", "Date_Update": "2026-01-01", "Update_Type": "Data", "Note": "x"}]}
-    with patch("faostat_mcp.server.faostat_get", return_value=rows) as get:
-        assert json.loads(await srv.faostat_list_updates("QCL")) == rows
-        assert json.loads(await srv.faostat_list_updates("QCL")) == rows
-    get.assert_called_once_with("/en/updates/QCL/")
+async def test_list_updates_parses_csv_and_caches():
+    text = '"Date_Update","Update_Type","Note"\n"2025-12-31","full",""\n'
+    with patch("faostat_mcp.server.faostat_get", return_value={"status": 200, "text": text}) as get:
+        first = json.loads(await srv.faostat_list_updates("QCL"))
+        assert json.loads(await srv.faostat_list_updates("QCL")) == first
+    get.assert_called_once_with("/en/updates/QCL/", params={"output_type": "csv"})
+    assert first == {"data": [{"Date_Update": "2025-12-31", "Update_Type": "full", "Note": ""}]}
     with patch("faostat_mcp.server.faostat_get", side_effect=FAOSTATRateLimitError("429")):
         assert json.loads(await srv.faostat_list_updates("RL"))["error"] == "FAOSTATRateLimitError"
 
 
-async def test_get_data_forwards_list_codes_and_isolates_cache():
+async def test_get_data_forwards_dimension_filters_and_isolates_cache():
     with patch("faostat_mcp.server.faostat_get", return_value=[{"v": 1}]) as get:
-        await srv.faostat_get_data("TM", list_codes={"List4Codes": "5,6"})
-        await srv.faostat_get_data("TM", list_codes={"List4Codes": "7"})
-        await srv.faostat_get_data("TM", list_codes={"List4Codes": "5,6"})  # cache hit
-    assert get.call_count == 2
-    assert get.call_args_list[0].kwargs["params"]["List4Codes"] == "5,6"
-    err = json.loads(await srv.faostat_get_data("TM", list_codes={"area": "4"}))
-    assert err["error"] == "ValueError"
+        await srv.faostat_get_data("TM", filters={"reporterarea": "2"})
+        await srv.faostat_get_data("TM", filters={"reporterarea": "3"})
+        await srv.faostat_get_data("TM", filters={"reporterarea": "2"})  # cache hit
+    data_calls = [c for c in get.call_args_list if c.args[0].startswith("/en/data/")]
+    assert len(data_calls) == 2
+    assert data_calls[0].kwargs["params"]["reporterarea"] == "2"
 
 
 async def test_get_data_server_csv_returns_raw_text():
@@ -1539,16 +1544,16 @@ async def test_get_data_server_csv_returns_raw_text():
     assert get.call_args.kwargs["params"]["output_type"] == "csv"
 
 
-async def test_datasize_payload_new_params():
-    with patch("faostat_mcp.server.faostat_post", return_value={"data": [{"NoRecords": 3}]}) as post:
-        await srv.faostat_get_datasize("QCL", domain_codes="QCL, QV", null_values=True,
-                                       no_records=1, list_codes={"List1Codes": "4"})
-    payload = post.call_args.kwargs["json"]
-    assert payload == {"domain_code": "QCL", "domain_codes": ["QCL", "QV"], "null_values": True,
-                       "no_records": 1, "List1Codes": "4"}
-    with patch("faostat_mcp.server.faostat_post", return_value={}) as post:
-        await srv.faostat_get_datasize("QV", year="2020")
-    assert post.call_args.kwargs["json"] == {"domain_code": "QV", "year": "2020"}  # unchanged default
+async def test_datasize_uses_data_no_records():
+    size = {"data": [{"NoRecords": 340}]}
+    with patch("faostat_mcp.server.faostat_get", return_value=size) as get:
+        out = json.loads(await srv.faostat_get_datasize("TM", year="2020", null_values=True,
+                                                         filters={"reporterarea": "2"}))
+    assert out == size
+    call = get.call_args
+    assert call.args[0] == "/en/data/TM/"
+    assert call.kwargs["params"] == {"no_records": True, "null_values": True,
+                                     "reporterarea": "2", "year": "2020"}
 
 
 async def test_dimensions_full_and_report_code():
@@ -1568,18 +1573,37 @@ async def test_codes_filters_bypass_full_code_table():
         assert get.call_args.kwargs == {}
 
 
-async def test_rankings_rank_type_and_extra_params():
-    with patch("faostat_mcp.server.faostat_post", return_value=[]) as post:
-        await srv.faostat_get_rankings("QCL", "5510", "15", "2022", rank_type="asc", filter_list=1,
-                                       domain_codes="QCL", list_codes={"List1Codes": "5000>"})
-    payload = post.call_args.kwargs["json"]
-    assert payload["rank_type"] == "ASC" and payload["filter_list"] == 1
-    assert payload["domain_codes"] == ["QCL"] and payload["List1Codes"] == "5000>"
-    with patch("faostat_mcp.server.faostat_post", return_value=[]) as post:
-        await srv.faostat_get_rankings("QCL", "5510", "15", "2022", rank_type="DESC")
-    assert post.call_args.kwargs["json"]["rank_type"] == "DESC"
-    err = json.loads(await srv.faostat_get_rankings("QCL", "5510", "15", "2022", rank_type="up"))
+async def test_rankings_sends_list_codes_form_and_ranks_locally():
+    rows = {"data": [{"Area": "A", "Value": 5.0}, {"Area": "B", "Value": 9.0},
+                     {"Area": "C"}, {"Area": "D", "Value": 1.0}]}
+    with patch("faostat_mcp.server.faostat_post", return_value=rows) as post, \
+         patch("faostat_mcp.server._dim_params", AsyncMock(return_value=_QCL_DIM_PARAMS)):
+        desc = json.loads(await srv.faostat_get_rankings("QCL", "5510", "15", "2020", limit=2,
+                                                          response_format="objects"))
+        asc = json.loads(await srv.faostat_get_rankings("QCL", "5510", "15", "2020", rank_type="asc",
+                                                         limit=0, response_format="objects"))
+    assert post.call_count == 1  # rank_type/limit reuse the cached rows
+    assert post.call_args.kwargs["data"] == {"domain_codes": "QCL", "List1Codes": "5000>", "List2Codes": "5510",
+                                             "List3Codes": "15", "List4Codes": "2020", "limit": 1000}
+    assert [(r["Area"], r["Ranking"]) for r in desc] == [("B", 1), ("A", 2)]
+    assert [r["Area"] for r in asc] == ["D", "A", "B"]  # no-Value row dropped
+    err = json.loads(await srv.faostat_get_rankings("QCL", "5510", "15", "2020", rank_type="up"))
     assert err["error"] == "ValueError"
+
+
+async def test_rankings_needs_area_element_item_year():
+    with patch("faostat_mcp.server._dim_params", AsyncMock(return_value={"area": "List1Codes"})):
+        err = json.loads(await srv.faostat_get_rankings("XX", "1", "2", "2020"))
+    assert err["error"] == "ValueError" and "element" in err["message"]
+
+
+def test_5xx_raises_retryable_server_error():
+    resp = httpx.Response(500, text="Please add at least one filter.", request=httpx.Request("GET", "http://x"))
+    with pytest.raises(FAOSTATServerError, match="at least one filter"):
+        client_module._raise_for_status(resp)
+    state = MagicMock()
+    state.outcome.exception.return_value = FAOSTATServerError("500")
+    assert client_module._retry_on_transient(state)
 
 
 async def test_discovery_filters():
