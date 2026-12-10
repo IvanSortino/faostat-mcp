@@ -6,9 +6,11 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.13"]
     steps:
       - uses: actions/checkout@v4
@@ -20,18 +22,58 @@ jobs:
       - uses: astral-sh/setup-uv@v6
 
       - name: Build wheel
+        shell: bash
         run: |
           pip install build
           python -m build --wheel
 
       # Install the wheel with its declared dependency ranges, as users get it.
-      - name: Unit tests against built wheel
+      - name: Unit and CLI tests against built wheel
+        shell: bash
         run: |
           pip install dist/*.whl pytest pytest-asyncio respx
           mkdir -p "$RUNNER_TEMP/wheel-tests"
-          cp tests/conftest.py tests/test_unit.py "$RUNNER_TEMP/wheel-tests/"
+          cp tests/conftest.py tests/test_unit.py tests/test_cli.py "$RUNNER_TEMP/wheel-tests/"
           cd "$RUNNER_TEMP/wheel-tests"
-          python -m pytest -o asyncio_mode=auto test_unit.py -q
+          python -m pytest -o asyncio_mode=auto test_unit.py test_cli.py -q
 
       - name: Fresh-install launch (stdio handshake via uvx)
+        shell: bash
         run: python tests/smoke_install.py uvx --python ${{ matrix.python-version }} --from dist/*.whl faostat-mcp
+
+      - name: Installer smoke test (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          FS_HOME: ${{ runner.temp }}/fs-home
+          FS_INSTALL_DIR: ${{ runner.temp }}/fs-bin
+          FS_MCP_AGENTS: none
+          NO_COLOR: "1"
+        run: |
+          ./install.sh
+          "$FS_INSTALL_DIR/fs" --version
+          "$FS_INSTALL_DIR/fs" --help >/dev/null
+          "$FS_INSTALL_DIR/fs" doctor --json >/dev/null || true
+          python tests/smoke_install.py "$FS_INSTALL_DIR/fs" mcp
+
+      - name: Installer smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FS_HOME: ${{ runner.temp }}\fs-home
+          FS_INSTALL_DIR: ${{ runner.temp }}\fs-bin
+          FS_MCP_AGENTS: none
+          NO_COLOR: "1"
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\install.ps1
+          if ($LASTEXITCODE -ne 0) { throw "install.ps1 exited $LASTEXITCODE" }
+          $fs = Join-Path $env:FS_INSTALL_DIR 'fs.exe'
+          & $fs --version
+          if ($LASTEXITCODE -ne 0) { throw "fs --version exited $LASTEXITCODE" }
+          & $fs --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "fs --help exited $LASTEXITCODE" }
+          $docJson = & $fs doctor --json
+          $checks = $docJson | ConvertFrom-Json
+          if ($checks | Where-Object { $_.check -eq 'file perms' }) { throw 'unexpected file perms check on Windows' }
+          python tests/smoke_install.py $fs mcp
+          if ($LASTEXITCODE -ne 0) { throw "smoke_install exited $LASTEXITCODE" }

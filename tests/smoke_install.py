@@ -17,14 +17,17 @@ import tempfile
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-EXPECTED_TOOLS = 23
+EXPECTED_TOOLS = 24
 
 
 async def main(command: list[str]) -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith("FAOSTAT_")}
     env["FAOSTAT_DISK_CACHE"] = "false"
-    # Empty HOME: no saved credentials, and an empty uv cache, like a new machine.
-    env["HOME"] = tempfile.mkdtemp(prefix="faostat-smoke-")
+    # Empty home: no saved credentials, and an empty uv cache, like a new machine.
+    home = tempfile.mkdtemp(prefix="faostat-smoke-")
+    env["HOME"] = home
+    env["USERPROFILE"] = home
+    env["UV_CACHE_DIR"] = os.path.join(home, "uv-cache")
     params = StdioServerParameters(command=command[0], args=command[1:], env=env)
 
     async with stdio_client(params) as (read, write):

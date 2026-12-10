@@ -11,7 +11,7 @@ import httpx
 import keyring
 
 from . import __version__, client
-from .agents import agents
+from .agents import agents, same_command
 
 
 @dataclass
@@ -24,10 +24,11 @@ class Check:
 
 
 def _tool(fs_path: str | None) -> list[Check]:
+    installer = r".\install.ps1" if platform.system() == "Windows" else "./install.sh"
     return [
         Check("Tool", "version", "ok", f"fs {__version__}, Python {platform.python_version()}"),
         Check("Tool", "fs on PATH", "ok", fs_path) if fs_path else
-        Check("Tool", "fs on PATH", "warn", "fs is not on PATH", "run ./install.sh, then open a new terminal"),
+        Check("Tool", "fs on PATH", "warn", "fs is not on PATH", f"run {installer}, then open a new terminal"),
     ]
 
 
@@ -59,7 +60,7 @@ def _credentials() -> list[Check]:
     else:
         out.append(Check("Credentials", "source", "fail", "not logged in", "fs login"))
 
-    if cred_file.exists() and cred_file.stat().st_mode & 0o077:
+    if platform.system() != "Windows" and cred_file.exists() and cred_file.stat().st_mode & 0o077:
         out.append(Check("Credentials", "file perms", "warn",
                          f"{cred_file} has mode {cred_file.stat().st_mode & 0o777:o} (should be 600)",
                          f"chmod 600 {cred_file}"))
@@ -106,9 +107,9 @@ def _mcp(fs_path: str | None) -> list[Check]:
                 out.append(Check("MCP", a.name, "warn", "installed, faostat MCP not set up", fix))
             continue
         cmd = a.command[0]
-        if not (shutil.which(cmd) or os.access(cmd, os.X_OK)):
+        if not (shutil.which(cmd) or (os.path.isfile(cmd) and os.access(cmd, os.X_OK))):
             out.append(Check("MCP", a.name, "fail", f"{cmd} does not exist", fix))
-        elif fs_path and a.command != [fs_path, "mcp"]:
+        elif fs_path and not same_command(a.command, fs_path):
             out.append(Check("MCP", a.name, "warn", f"runs `{' '.join(a.command)}`, not `{fs_path} mcp`", fix))
         else:
             out.append(Check("MCP", a.name, "ok", " ".join(a.command)))

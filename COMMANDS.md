@@ -15,18 +15,24 @@ also a CLI command: `faostat_get_data` → `fs get-data`. Run `fs <command> --he
 ## Install
 
 ```bash
+# macOS / Linux
 ./install.sh
+```
+
+```powershell
+# Windows (PowerShell; if script execution is blocked: powershell -ExecutionPolicy Bypass -File .\install.ps1)
+.\install.ps1
 ```
 
 | Variable | Effect |
 |---|---|
-| `FS_HOME` | where the Python venv goes (default `~/.local/share/fs-cli`) |
-| `FS_INSTALL_DIR` | where the `fs` link goes (default: first writable of `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
+| `FS_HOME` | where the Python venv goes (default `~/.local/share/fs-cli` on macOS/Linux, `%LOCALAPPDATA%\fs-cli` on Windows) |
+| `FS_INSTALL_DIR` | where `fs` goes (default: first writable of `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin` on macOS/Linux; `%LOCALAPPDATA%\fs-cli\bin` on Windows) |
 | `FS_MCP_AGENTS` | skips the agent question: `none` (CLI only), `claude-code`, `claude-desktop`, a comma list, or `all`. Unset: a terminal shows a menu of the agents found (numbers, `a` = all, `n` = none; Enter = all); a non-interactive run registers all found. |
-| `PYTHON` | Python 3.10+ interpreter used to build the venv (default `python3`) |
+| `PYTHON` | Python 3.10+ interpreter used to build the venv (default `python3` on macOS/Linux, auto-detected `py -3` / `python` on Windows) |
 | `NO_COLOR` | plain output |
 
-Re-run `./install.sh` after `git pull` to update.
+Re-run `./install.sh` (or `.\install.ps1` on Windows) after `git pull` to update.
 
 ## Setup
 
@@ -79,13 +85,13 @@ fs resolve-name country "Côte d'Ivoire"
 |---|---|
 | `--area`, `--element`, `--item`, `--year` | filter codes; several values comma-separated (`--area 114,79 --year 2022,2023`) |
 | `--area-cs`, `--element-cs`, `--item-cs`, `--year-cs` | coding system of the codes, passed to the API. Codes are still validated against FAOSTAT's own codes, so e.g. `--area KEN --area-cs ISO3` is currently rejected. |
+| `--filters JSON` | other dimensions by id, e.g. `--filters '{"reporterarea": "2", "partnerarea": "231"}'` for TM (ids from `get-dimensions`) |
 | `--limit N` | rows returned (default 50; `0` = all) |
 | `--response-format` | `compact` (default), `objects`, `csv`, or `server_csv` (FAOSTAT's own CSV, unchanged; ignores `--limit`/`--fields`) |
 | `--fields A,B,C` | keep only these columns (e.g. `Area,Year,Value,Unit`) |
 | `--show-codes` / `--no-show-codes` | add code columns (default off) |
 | `--show-unit` / `--no-show-unit` | unit column (default on) |
 | `--show-flags` / `--no-show-flags` | flag columns (default off) |
-| `--filters JSON` | other dimensions by id, e.g. `--filters '{"reporterarea": "2", "partnerarea": "231"}'` for TM (ids from `get-dimensions`) |
 | `--null-values` / `--no-null-values` | include empty values (default off) |
 | `--lang` | `en` (default), `fr`, `es`, … |
 

@@ -474,7 +474,7 @@ def _load_credentials_from_storage() -> tuple[str, str]:
     # 2. Fallback file (~/.config/faostat-mcp/credentials.json), used only without a keychain
     if _CREDENTIALS_FILE.exists():
         try:
-            data = _json.loads(_CREDENTIALS_FILE.read_text())
+            data = _json.loads(_CREDENTIALS_FILE.read_text(encoding="utf-8-sig"))
             u, p = data.get("username", ""), data.get("password", "")
         except Exception:
             return "", ""
@@ -498,9 +498,11 @@ def _save_credentials_to_storage(username: str, password: str) -> str:
         logger.warning("Keychain unavailable (%s) — saving credentials to %s", exc, _CREDENTIALS_FILE)
     _CREDENTIALS_FILE.parent.mkdir(parents=True, exist_ok=True)
     _CREDENTIALS_FILE.write_text(
-        _json.dumps({"username": username, "password": password})
+        _json.dumps({"username": username, "password": password}),
+        encoding="utf-8",
     )
-    _CREDENTIALS_FILE.chmod(0o600)  # owner read/write only
+    if os.name != "nt":
+        _CREDENTIALS_FILE.chmod(0o600)  # owner read/write only
     return str(_CREDENTIALS_FILE)
 
 
@@ -592,10 +594,10 @@ def _raise_for_status(response: httpx.Response) -> None:
         )
     if response.status_code == 429:
         raise FAOSTATRateLimitError(f"429 Rate limit exceeded.{detail}")
-    response.raise_for_status()
-
     if response.status_code >= 500:
         raise FAOSTATServerError(f"{response.status_code} FAOSTAT server error.{detail}")
+    response.raise_for_status()
+
 
 def _retry_on_transient(retry_state) -> bool:
     """Retry on transport errors and 5xx server errors."""
@@ -679,9 +681,9 @@ async def faostat_post(
     json: Any = None,
     params: dict[str, Any] | None = None,
     datasource: str | None = None,
+    data: dict[str, Any] | None = None,
 ) -> Any:
     """Rate-limited POST request to the FAOSTAT API. data= sends a form body (rankings)."""
-    data: dict[str, Any] | None = None,
     await _throttle()
     tm = _get_token_manager()
     merged_params = _build_params(params, datasource)

@@ -127,15 +127,25 @@ def _mcp_install(args: argparse.Namespace) -> int:
 
 def _mcp_list(args: argparse.Namespace) -> int:
     """One tab-separated line per agent that is installed or has a faostat entry: id, name, status."""
-    from .agents import agents
+    from .agents import agents, same_command
     for a in agents():
         if a.command is None and not a.detected:
             continue
         status = ("not set up" if a.command is None else
-                  "registered" if a.command == [args.command, "mcp"] else
+                  "registered" if same_command(a.command, args.command) else
                   f"runs {' '.join(a.command)}")
         print(f"{a.id}\t{a.name}\t{status}")
     return 0
+
+
+def _default_fs_path() -> str:
+    found = shutil.which("fs")
+    if found:
+        return found
+    exe = os.path.abspath(sys.argv[0])
+    if os.name == "nt" and not exe.lower().endswith(".exe") and os.path.exists(exe + ".exe"):
+        return exe + ".exe"
+    return exe
 
 
 def build_parser(tools) -> argparse.ArgumentParser:
@@ -155,7 +165,7 @@ def build_parser(tools) -> argparse.ArgumentParser:
     sp = sub.add_parser("mcp", help="run the MCP server on stdio (`fs mcp install` registers it with agents)")
     sp.set_defaults(run=_mcp_serve)
     mcp_sub = sp.add_subparsers(metavar="<action>")
-    fs_path = shutil.which("fs") or os.path.abspath(sys.argv[0])
+    fs_path = _default_fs_path()
     ip = mcp_sub.add_parser("install", help="register `fs mcp` with Claude Code / Claude Desktop")
     ip.add_argument("--agent", default="all", help="claude-code, claude-desktop, a comma list, or all detected (default)")
     ip.add_argument("--command", default=fs_path, help="the fs executable the agents run (default: fs on PATH)")
@@ -180,6 +190,12 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO if verbose else logging.ERROR,
                         format="%(levelname)s %(name)s: %(message)s")
     command = next((a for a in argv if not a.startswith("-")), None)
+    # On Windows, piped/redirected stdio defaults to cp1252 and crashes on UTF-8 data and doctor glyphs.
+    # Leave stdio untouched when running `fs mcp` (the MCP server manages its own UTF-8 stream).
+    if command != "mcp" or len(argv) > argv.index("mcp") + 1:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
     if command in _BUILTINS or (command is None and "--version" in argv):
         tools = []  # skip loading the server (mcp, pydantic): ~0.2 s faster
     else:

@@ -39,6 +39,11 @@ run() { "$@" >>"$log" 2>&1; } # quiet, logged
 
 printf '\n  %sfs%s %s· FAOSTAT CLI + MCP installer%s\n\n' "$B" "$X" "$D" "$X"
 
+case "$(uname -s 2>/dev/null || echo '')" in
+  MINGW*|MSYS*|CYGWIN*)
+    die "Platform" "install.sh is for macOS and Linux" "On Windows, run in PowerShell: .\\install.ps1 (or: powershell -ExecutionPolicy Bypass -File .\\install.ps1)" ;;
+esac
+
 # ── 1. Python ─────────────────────────────────────────────────────────────────
 python="${PYTHON:-python3}"
 command -v "$python" >/dev/null 2>&1 ||

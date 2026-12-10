@@ -49,7 +49,7 @@ The [Model Context Protocol](https://modelcontextprotocol.io) is an open standar
 
 ## Features
 
-- **23 MCP tools** covering every FAOSTAT endpoint (data, metadata, rankings, bulk downloads, reports)
+- **24 MCP tools** covering every FAOSTAT endpoint (data, metadata, rankings, bulk downloads, reports)
 - **245 countries and territories** across dozens of domains: crops, livestock, trade, food security, emissions, forestry, fisheries, and more
 - Built-in **rate limiting** (2 req/s) — safe for the FAOSTAT production API out of the box
 - **Auto-retry** with exponential backoff on transient network errors
@@ -91,7 +91,16 @@ pip install -e .
 ### `fs` command line (CLI + MCP in one tool)
 
 ```bash
+# macOS / Linux
 ./install.sh        # venv in ~/.local/share/fs-cli, links `fs` onto PATH, registers `fs mcp` with Claude Code / Desktop
+```
+
+```powershell
+# Windows (PowerShell)
+.\install.ps1       # venv in %LOCALAPPDATA%\fs-cli, puts fs.exe on user PATH, registers `fs mcp` with Claude Code / Desktop
+```
+
+```bash
 fs login            # username + password → system keychain; the 1-hour token then renews automatically
 fs doctor           # checks tool, keychain, login, API and MCP setup; every problem shows its fix
 fs search-codes QCL area kenya
@@ -100,7 +109,7 @@ fs --help           # every MCP tool is also a command (faostat_get_data → fs 
 ```
 
 `fs mcp` runs the MCP server on stdio; `fs mcp install [--agent claude-code|claude-desktop]` (re)registers it.
-`FS_MCP_AGENTS=none ./install.sh` installs the CLI only. `fs logout` removes the stored credentials.
+`FS_MCP_AGENTS=none ./install.sh` (or `$env:FS_MCP_AGENTS="none"; .\install.ps1` on Windows) installs the CLI only. `fs logout` removes the stored credentials.
 
 ### Configure credentials
 
@@ -143,7 +152,7 @@ Then set `REDIS_HOST_IP_ADDRESS`, `REDIS_HOST_PORT_NUMBER`, and `REDIS_DATABASE`
 mcp dev faostat_mcp/server.py
 ```
 
-Opens a browser UI at `http://localhost:5173` where you can browse and test all 23 tools interactively.
+Opens a browser UI at `http://localhost:5173` where you can browse and test all 24 tools interactively.
 
 ### Production mode (stdio transport, for Claude Desktop)
 

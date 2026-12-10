@@ -1,6 +1,8 @@
 """Offline tests for the `fs` CLI: generated commands, login/logout, mcp install, doctor."""
 
 import json
+import ntpath
+import os
 import subprocess
 import sys
 from unittest.mock import patch
@@ -126,3 +128,76 @@ def test_doctor_reports_missing_login_with_fix(monkeypatch, capsys):
     checks = {c["check"]: c for c in json.loads(capsys.readouterr().out)}
     assert checks["source"]["status"] == "fail" and checks["source"]["fix"] == "fs login"
     assert checks["login"]["status"] == "fail"
+
+
+def test_mcp_install_desktop_handles_utf8_and_bom(tmp_path, monkeypatch):
+    config = tmp_path / "claude_desktop_config.json"
+    config.write_bytes("\ufeff".encode("utf-8") + json.dumps({"note": "Côte d'Ivoire"}).encode("utf-8"))
+    monkeypatch.setattr(agents_module, "_desktop_config", lambda: config)
+
+    cmd = r"C:\Users\José\AppData\Local\fs-cli\bin\fs.exe"
+    assert cli.main(["mcp", "install", "--agent", "claude-desktop", "--command", cmd]) == 0
+    data = json.loads(config.read_text(encoding="utf-8"))
+    assert data["note"] == "Côte d'Ivoire"
+    assert data["mcpServers"]["faostat"] == {"command": cmd, "args": ["mcp"]}
+
+
+def test_desktop_config_windows_standard_and_msix(tmp_path, monkeypatch):
+    monkeypatch.setattr(agents_module.platform, "system", lambda: "Windows")
+    appdata = tmp_path / "Roaming"
+    local = tmp_path / "Local"
+    monkeypatch.setenv("APPDATA", str(appdata))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+
+    assert agents_module._desktop_config() == appdata / "Claude" / "claude_desktop_config.json"
+
+    msix_pkg = local / "Packages" / "Claude_pzs8sxrjxfjjc"
+    msix_pkg.mkdir(parents=True)
+    expected = msix_pkg / "LocalCache" / "Roaming" / "Claude" / "claude_desktop_config.json"
+    assert agents_module._desktop_config() == expected
+    monkeypatch.setattr(agents_module.shutil, "which", lambda _name: None)
+    desktop = next(a for a in agents_module.agents() if a.id == "claude-desktop")
+    assert desktop.detected is True
+
+
+def test_same_command_windows_case_and_slashes(monkeypatch):
+    monkeypatch.setattr(agents_module.os, "path", ntpath)
+    assert agents_module.same_command([r"C:\Users\Alice\fs.exe", "mcp"], r"c:/users/alice/fs.EXE")
+    assert not agents_module.same_command([r"C:\Users\Alice\fs.exe", "serve"], r"C:\Users\Alice\fs.exe")
+
+
+def test_doctor_windows_skips_chmod_and_suggests_ps1(tmp_path, monkeypatch, capsys):
+    cred = client_module._CREDENTIALS_FILE
+    cred.write_text(json.dumps({"username": "u", "password": "p"}), encoding="utf-8")
+    if os.name != "nt":
+        cred.chmod(0o644)
+    monkeypatch.setattr(doctor_module.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(doctor_module.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(doctor_module, "agents", lambda: [])
+
+    async def _no_conn():
+        return []
+
+    monkeypatch.setattr(doctor_module, "_connection", _no_conn)
+    cli.main(["doctor", "--json"])
+    checks = {c["check"]: c for c in json.loads(capsys.readouterr().out)}
+    assert "file perms" not in checks
+    assert r".\install.ps1" in checks["fs on PATH"]["fix"]
+
+
+def test_cli_unicode_output_survives_cp1252_pipe():
+    env = os.environ.copy()
+    env["PYTHONIOENCODING"] = "cp1252"
+    code = (
+        "from unittest.mock import patch\n"
+        "import faostat_mcp.doctor as d\n"
+        "from faostat_mcp import cli\n"
+        "async def fake_checks():\n"
+        "    return [d.Check('Tool', 'ok', 'ok', 'Côte d\\'Ivoire'), d.Check('Tool', 'bad', 'fail', 'err', 'fix')]\n"
+        "with patch('faostat_mcp.doctor.run_checks', side_effect=fake_checks):\n"
+        "    assert cli.main(['doctor']) == 1\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True)
+    assert res.returncode == 0, res.stderr.decode("utf-8", errors="replace")
+    out = res.stdout.decode("utf-8")
+    assert "✓" in out and "✗" in out and "→" in out and "Côte d'Ivoire" in out
