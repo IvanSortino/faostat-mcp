@@ -1,6 +1,8 @@
 """Offline tests for the `fs` CLI: generated commands, login/logout, mcp install, doctor."""
 
 import json
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
@@ -67,6 +69,10 @@ def test_tool_call_prints_result_and_exit_code(capsys):
     with patch("faostat_mcp.server.faostat_get", side_effect=client_module.FAOSTATAuthError("nope")):
         assert cli.main(["ping"]) == 1
 
+    with patch("faostat_mcp.server.faostat_get", side_effect=RuntimeError("Server error '500'\nmore")):
+        assert cli.main(["ping"]) == 1
+    assert capsys.readouterr().err == "error: RuntimeError: Server error '500'\n"
+
 
 def test_login_saves_to_keychain_and_logout_removes(isolated, monkeypatch):
     monkeypatch.setattr("getpass.getpass", lambda prompt: "pw")
@@ -87,6 +93,16 @@ def test_mcp_install_desktop_keeps_other_servers(tmp_path, monkeypatch):
     data = json.loads(config.read_text())
     assert data["mcpServers"]["faostat"] == {"command": "/bin/fs", "args": ["mcp"]}
     assert data["mcpServers"]["sws"]["command"] == "sws" and data["other"] == 1
+
+
+@pytest.mark.parametrize("argv", [["--version"], ["doctor", "--help"], ["mcp", "install", "--help"]])
+def test_builtin_commands_skip_server_import(argv):
+    code = (
+        "import sys\nfrom faostat_mcp import cli\n"
+        f"try: cli.main({argv!r})\nexcept SystemExit: pass\n"
+        "assert 'faostat_mcp.server' not in sys.modules, 'server was imported'"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, capture_output=True)
 
 
 def test_doctor_reports_missing_login_with_fix(monkeypatch, capsys):

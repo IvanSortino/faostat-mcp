@@ -32,7 +32,12 @@ def _print_result(result: str) -> int:
 
 def _call_tool(tool, names: list[str], args: argparse.Namespace) -> int:
     os.environ.setdefault("FAOSTAT_NO_UPDATE_CHECK", "1")
-    return _print_result(asyncio.run(tool.fn(**{n: getattr(args, n) for n in names})))
+    try:
+        result = asyncio.run(tool.fn(**{n: getattr(args, n) for n in names}))
+    except Exception as exc:  # e.g. an API 5xx the tool does not catch: one line, not a traceback
+        print(f"error: {type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}", file=sys.stderr)
+        return 1
+    return _print_result(result)
 
 
 def _add_tool_command(sub, tool) -> None:
@@ -149,13 +154,22 @@ def build_parser(tools) -> argparse.ArgumentParser:
     return p
 
 
+_BUILTINS = {"login", "logout", "doctor", "mcp"}
+
+
 def main(argv: list[str] | None = None) -> int:
-    verbose = "-v" in (argv or sys.argv[1:]) or "--verbose" in (argv or sys.argv[1:])
+    argv = sys.argv[1:] if argv is None else argv
+    verbose = "-v" in argv or "--verbose" in argv
     # Before importing the server, so its import-time logs (e.g. no Redis) stay quiet.
     logging.basicConfig(level=logging.INFO if verbose else logging.ERROR,
                         format="%(levelname)s %(name)s: %(message)s")
-    from . import server
-    args = build_parser(server.mcp._tool_manager.list_tools()).parse_args(argv)
+    command = next((a for a in argv if not a.startswith("-")), None)
+    if command in _BUILTINS or (command is None and "--version" in argv):
+        tools = []  # skip loading the server (mcp, pydantic): ~0.2 s faster
+    else:
+        from . import server
+        tools = server.mcp._tool_manager.list_tools()
+    args = build_parser(tools).parse_args(argv)
     try:
         return args.run(args)
     except KeyboardInterrupt:
