@@ -144,4 +144,4 @@ fs get-data QCL --area 114,79 --item 15 --element 2510 --year 2022,2023 \
 | `FAOSTAT_BASE_URL` | API base (default `https://faostatservices.fao.org/api/v1`) |
 | `FAOSTAT_DEFAULT_LANG` | default `--lang` |
 | `DISK_CACHE_TTL`, `MEM_CACHE_TTL`, `REDIS_CACHE_TTL` | cache lifetimes in seconds |
-| `REDIS_HOST_IP_ADDRESS`, `REDIS_HOST_PORT_NUMBER`, `REDIS_DATABASE`, `REDIS_USERNAME`, `REDIS_PASSWORD` | optional Redis cache |
+| `REDIS_HOST_IP_ADDRESS`, `REDIS_HOST_PORT_NUMBER`, `REDIS_DATABASE`, `REDIS_USERNAME`, `REDIS_PASSWORD` | optional Redis cache, used only when `REDIS_HOST_IP_ADDRESS` is set (2 s timeouts; on failure it falls back to disk + memory and `fs doctor` reports it) |

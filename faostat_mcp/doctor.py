@@ -86,6 +86,17 @@ async def _connection() -> list[Check]:
     return [login, ping]
 
 
+def _cache() -> list[Check]:
+    host = os.getenv("REDIS_HOST_IP_ADDRESS")
+    if not host:
+        return [Check("Cache", "Redis", "ok", "not configured: disk + memory cache only")]
+    where = f"{host}:{os.getenv('REDIS_HOST_PORT_NUMBER', '6379')}/{os.getenv('REDIS_DATABASE', '0')}"
+    if client._get_redis_connector():
+        return [Check("Cache", "Redis", "ok", f"{where} answers")]
+    return [Check("Cache", "Redis", "fail", f"{where} unreachable or login refused (run `fs -v doctor` for the cause)",
+                  "fix REDIS_HOST_IP_ADDRESS / REDIS_PASSWORD, or unset REDIS_HOST_IP_ADDRESS to disable Redis")]
+
+
 def _mcp(fs_path: str | None) -> list[Check]:
     out = []
     for a in agents():
@@ -108,4 +119,4 @@ def _mcp(fs_path: str | None) -> list[Check]:
 
 async def run_checks() -> list[Check]:
     fs_path = shutil.which("fs")
-    return [*_tool(fs_path), *_credentials(), *await _connection(), *_mcp(fs_path)]
+    return [*_tool(fs_path), *_credentials(), *await _connection(), *_cache(), *_mcp(fs_path)]

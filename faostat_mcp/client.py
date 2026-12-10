@@ -137,31 +137,32 @@ class DiskCache:
 # Hybrid caching management
 # ---------------------------------------------------------------------------
 
+_REDIS_TIMEOUT = 2.0  # seconds; an unreachable Redis must not stall startup or every tool call
+
+
 def _get_redis_connector() -> redis.Redis | None:
-    """Redis connection management."""
+    """Connect to Redis when REDIS_HOST_IP_ADDRESS is set; None (disk + memory cache only) otherwise."""
+    ip_address = os.getenv("REDIS_HOST_IP_ADDRESS")
+    if not ip_address:
+        return None  # Redis is opt-in: never probe localhost on its own
+    port = os.getenv("REDIS_HOST_PORT_NUMBER", "6379")
+    data_base = os.getenv("REDIS_DATABASE", "0")
     try:
-        ip_address = os.getenv("REDIS_HOST_IP_ADDRESS", "localhost")
-        port = os.getenv("REDIS_HOST_PORT_NUMBER", "6379")
-        data_base = os.getenv("REDIS_DATABASE", "0")
-        username = os.getenv("REDIS_USERNAME", None)
-        password = os.getenv("REDIS_PASSWORD", None)
         redis_conn = redis.from_url(
             f"redis://{ip_address}:{port}/{data_base}",
-            username=username,
-            password=password, 
-            decode_responses=True
-            )
+            username=os.getenv("REDIS_USERNAME") or None,
+            password=os.getenv("REDIS_PASSWORD") or None,
+            decode_responses=True,
+            socket_connect_timeout=_REDIS_TIMEOUT,
+            socket_timeout=_REDIS_TIMEOUT,
+        )
         if not redis_conn.ping():
-            raise Exception("The Redis server instance seems to be down!")
-        logger.info("Successfully initialize the redis caching!")
+            raise redis.ConnectionError("PING was not answered")
+        logger.info("Redis cache enabled at %s:%s/%s", ip_address, port, data_base)
         return redis_conn
-    except (redis.ConnectionError ,redis.AuthenticationError) as error_msg:
-        logger.warning(
-            f"Unable to initialize the redis caching due to {type(error_msg).__name__} : {str(error_msg)}!")
-        return None
-    except Exception as error_msg:
-        logger.warning(
-            f"An unpexctedt error occurs. {type(error_msg).__name__} : {str(error_msg)}!")
+    except Exception as exc:
+        logger.error("Redis cache disabled — %s:%s/%s: %s: %s (falling back to disk + memory cache)",
+                     ip_address, port, data_base, type(exc).__name__, exc)
         return None
     
 
@@ -189,6 +190,8 @@ class HybridCaching:
         self.MAX_CACHE_SIZE = max_mem_cache_size
         # Get FAOSTAT token from the env
         self.user_token = user_token
+        # Redis keys carry a digest, never the token itself (keys are visible to anyone with Redis access)
+        self._redis_user = hashlib.sha256((user_token or "").encode()).hexdigest()[:16]
         # Initialise redis connection to handle large scale distributed caching
         self.redis_conn = redis_conn
         # Initialise SQLite disk cache for cross-session persistence
@@ -266,12 +269,12 @@ class HybridCaching:
         if self.redis_conn and not self.get_redis_cache(tool_name, args):
             try:
                 self.redis_conn.setex(
-                    f"mcp:cache:{self.user_token}:{tool_name}:{args_hash}", 
-                    self.REDIS_CACHE_TTL, 
+                    f"mcp:cache:{self._redis_user}:{tool_name}:{args_hash}",
+                    self.REDIS_CACHE_TTL,
                     json.dumps(data)
                     )
                 return False
-            except (redis.RedisError, json.JSONDecodeError) as error_msg:
+            except (redis.RedisError, TypeError, ValueError) as error_msg:  # json.dumps raises TypeError/ValueError
                 logger.error(f"Unable to set redis cache due to {type(error_msg).__name__} : {str(error_msg)}!")
                 return True
         return True
@@ -280,7 +283,7 @@ class HybridCaching:
         """Retrieve redis cache if it exists and hasn't expired."""
         args_hash = HybridCaching.__create_cache_key(args)
         if self.redis_conn:
-            cache_key = f"mcp:cache:{self.user_token}:{tool_name}:{args_hash}"
+            cache_key = f"mcp:cache:{self._redis_user}:{tool_name}:{args_hash}"
             try:
                 pipe = self.redis_conn.pipeline()
                 pipe.get(cache_key)
@@ -293,33 +296,26 @@ class HybridCaching:
         return None
 
     def __remove_expired_mem_cache(self):
-        """Search and remove expired cache to free up memory."""
-        oldest_expiry = HybridCaching.min_heap_ttl[0][0] if HybridCaching.min_heap_ttl else None
-        while oldest_expiry:
-            if not (time.time() > oldest_expiry):
-                break
-            # Remove expired cache ttl from the heap
-            oldest_expiry, oldest_user_token, oldest_cache_key = heapq.heappop(HybridCaching.min_heap_ttl)
-            if HybridCaching.user_caches[oldest_user_token][oldest_cache_key]:
-                # Verify if the cache ttl has not been changed by a previous cache hit
-                if HybridCaching.user_caches[oldest_user_token][oldest_cache_key][0] == oldest_expiry:
-                    # Remove expired element from the memory cache
-                    del HybridCaching.user_caches[oldest_user_token][oldest_cache_key]
-                    if not len(HybridCaching.user_caches[oldest_user_token]):
-                        del HybridCaching.user_caches[oldest_user_token]
-            oldest_expiry = HybridCaching.min_heap_ttl[0][0] if HybridCaching.min_heap_ttl else None
-        
-        # Prevent cache to grow indefinitely by constraining its size
-        oldest_user_token = HybridCaching.min_heap_ttl[0][1] if HybridCaching.min_heap_ttl else None
-        while oldest_user_token:
-            if len(HybridCaching.user_caches[oldest_user_token]) <= self.MAX_CACHE_SIZE:
-                break
-            oldest_expiry, oldest_user_token, oldest_cache_key = heapq.heappop(HybridCaching.min_heap_ttl)
-            if HybridCaching.user_caches[oldest_user_token][oldest_cache_key]:
-                del HybridCaching.user_caches[oldest_user_token][oldest_cache_key]
-                if not len(HybridCaching.user_caches[oldest_user_token]):
-                        del HybridCaching.user_caches[oldest_user_token]
-            oldest_user_token = HybridCaching.min_heap_ttl[0][1] if HybridCaching.min_heap_ttl else None
+        """Remove expired entries, then the oldest ones while this user's cache is over MAX_CACHE_SIZE.
+
+        The heap holds one entry per set/hit, so entries can be stale (key already evicted, or its
+        expiry pushed back by a later hit): those are skipped, never looked up blindly.
+        """
+        heap, caches = HybridCaching.min_heap_ttl, HybridCaching.user_caches
+
+        def drop(expiry, token, key):
+            entry = caches.get(token, {}).get(key)
+            if entry is None or entry[0] != expiry:
+                return  # stale heap entry
+            del caches[token][key]
+            if not caches[token]:
+                del caches[token]
+
+        now = time.time()
+        while heap and heap[0][0] < now:
+            drop(*heapq.heappop(heap))
+        while heap and len(caches.get(self.user_token, {})) > self.MAX_CACHE_SIZE:
+            drop(*heapq.heappop(heap))
 
     @staticmethod
     def __create_cache_key(args: dict) -> str:

@@ -954,8 +954,30 @@ class TestHybridCaching(unittest.TestCase):
         with patch.object(cache, 'get_redis_cache', return_value=None):
             cache.set_redis_cache("faostat_list_groups", {"lang": "en"}, {"result": "data"})
             mock_redis.setex.assert_called_once()
-            call_args = mock_redis.setex.call_args[0]
-            assert "mcp:cache:user1:faostat_list_groups" in call_args[0]
+            key = mock_redis.setex.call_args[0][0]
+            assert key.startswith(f"mcp:cache:{cache._redis_user}:faostat_list_groups:")
+            assert "user1" not in key  # the token never appears in a Redis key
+
+    @patch("faostat_mcp.client.time.time")
+    def test_size_cap_without_token(self, mock_time):
+        """The size cap applies when user_token is empty (the default when logged in via keychain)."""
+        mock_time.return_value = 1000.0
+        cache = HybridCaching(max_mem_cache_size=2, user_token="")
+        for i in range(5):
+            cache.set_mem_cache("tool", {"i": i}, i)
+        assert len(HybridCaching.user_caches[""]) == 2
+
+    @patch("faostat_mcp.client.time.time")
+    def test_eviction_skips_stale_heap_entries(self, mock_time):
+        """A hit leaves a stale heap entry; evicting must not KeyError on it later."""
+        mock_time.return_value = 1000.0
+        cache = HybridCaching(max_mem_cache_size=1, user_token="tok")
+        cache.set_mem_cache("t", {"k": "A"}, 1)
+        mock_time.return_value = 1001.0
+        cache.get_mem_cache("t", {"k": "A"})
+        cache.set_mem_cache("t", {"k": "B"}, 2)
+        cache.set_mem_cache("t", {"k": "C"}, 3)
+        assert list(HybridCaching.user_caches["tok"].values())[0][1] == 3
 
     def test_get_redis_cache_hit(self):
         """Verify redis retrieves data, refreshes TTL, and decodes JSON."""
@@ -1050,12 +1072,11 @@ class TestFallback(unittest.IsolatedAsyncioTestCase):
 # _get_redis_connector method — Redis connection logic
 # ---------------------------------------------------------------------------
 
+@patch.dict("os.environ", {"REDIS_HOST_IP_ADDRESS": "127.0.0.1"})
 class TestRedisConnector(unittest.TestCase):
     @patch("faostat_mcp.client.redis.from_url")
-    @patch("faostat_mcp.client.os.getenv")
-    def test_connector_success(self, mock_getenv, mock_redis_from_url):
-        """Test successful Redis connection and ping."""
-        mock_getenv.side_effect = lambda k, d=None: "127.0.0.1" if k == "REDIS_HOST_IP_ADDRESS" else d
+    def test_connector_success(self, mock_redis_from_url):
+        """Test successful Redis connection and ping, with bounded socket timeouts."""
         mock_conn = MagicMock()
         mock_conn.ping.return_value = True
         mock_redis_from_url.return_value = mock_conn
@@ -1063,6 +1084,15 @@ class TestRedisConnector(unittest.TestCase):
         assert result == mock_conn
         mock_redis_from_url.assert_called_once()
         mock_conn.ping.assert_called_once()
+        kwargs = mock_redis_from_url.call_args.kwargs
+        assert kwargs["socket_connect_timeout"] and kwargs["socket_timeout"]
+
+    @patch("faostat_mcp.client.redis.from_url")
+    def test_connector_not_used_when_unconfigured(self, mock_redis_from_url):
+        """Redis is opt-in: without REDIS_HOST_IP_ADDRESS nothing is contacted."""
+        with patch.dict("os.environ", {"REDIS_HOST_IP_ADDRESS": ""}):
+            assert _get_redis_connector() is None
+        mock_redis_from_url.assert_not_called()
 
     @patch("faostat_mcp.client.redis.from_url")
     def test_connector_ping_failure(self, mock_redis_from_url):
@@ -1087,11 +1117,10 @@ class TestRedisConnector(unittest.TestCase):
         result = _get_redis_connector()
         assert result is None
 
+    @patch.dict("os.environ", {"REDIS_PASSWORD": "wrong_pass"})
     @patch("faostat_mcp.client.redis.from_url")
-    @patch("faostat_mcp.client.os.getenv")
-    def test_connector_authentication_failure(self, mock_getenv, mock_redis_from_url):
+    def test_connector_authentication_failure(self, mock_redis_from_url):
         """Test behavior when credentials (password/username) are wrong."""
-        mock_getenv.side_effect = lambda k, d=None: "wrong_pass" if k == "REDIS_PASSWORD" else d
         mock_conn = MagicMock()
         mock_conn.ping.side_effect = redis.AuthenticationError("Invalid password")
         mock_redis_from_url.return_value = mock_conn
