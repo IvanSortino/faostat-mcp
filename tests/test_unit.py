@@ -10,6 +10,7 @@ Tests cover:
 
 import base64
 import json
+import os
 import pathlib
 import tempfile
 import time
@@ -1310,22 +1311,19 @@ async def test_search_codes_cache_hit_bypasses_api(mock_cache):
 # ---------------------------------------------------------------------------
 
 
-def test_disk_cache_stores_and_retrieves():
+# tmp_path, not TemporaryDirectory: the open SQLite file can't be deleted on Windows.
+def test_disk_cache_stores_and_retrieves(tmp_path):
     """DiskCache stores a value and retrieves it before expiry."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cache = DiskCache(db_path=pathlib.Path(tmpdir) / "test.db", ttl=60)
-        cache.set("key1", {"answer": 42})
-        result = cache.get("key1")
-    assert result == {"answer": 42}
+    cache = DiskCache(db_path=tmp_path / "test.db", ttl=60)
+    cache.set("key1", {"answer": 42})
+    assert cache.get("key1") == {"answer": 42}
 
 
-def test_disk_cache_expires_entries():
+def test_disk_cache_expires_entries(tmp_path):
     """DiskCache returns None for entries past their TTL."""
-    with tempfile.TemporaryDirectory() as tmpdir:
-        cache = DiskCache(db_path=pathlib.Path(tmpdir) / "test.db", ttl=-1)  # already expired
-        cache.set("key1", {"answer": 42})
-        result = cache.get("key1")
-    assert result is None
+    cache = DiskCache(db_path=tmp_path / "test.db", ttl=-1)  # already expired
+    cache.set("key1", {"answer": 42})
+    assert cache.get("key1") is None
 
 
 @patch.dict("os.environ", {"FAOSTAT_DISK_CACHE": "false"})
@@ -1478,7 +1476,8 @@ def test_credentials_fall_back_to_file_without_keychain(cred_file, monkeypatch):
     monkeypatch.setattr(client_module, "keyring", _FakeKeyring(fail=True))
 
     assert _save_credentials_to_storage("u@fao.org", "pw") == str(cred_file)
-    assert cred_file.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":  # Windows has no POSIX file modes; the code skips chmod there
+        assert cred_file.stat().st_mode & 0o777 == 0o600
     assert _load_credentials_from_storage() == ("u@fao.org", "pw")
 
 
