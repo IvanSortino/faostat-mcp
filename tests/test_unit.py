@@ -1503,3 +1503,94 @@ async def test_token_renewed_after_expires_in_even_without_jwt_exp(monkeypatch):
     monkeypatch.setattr(client_module.time, "time", lambda: now + 3600 - 30)  # inside 60 s buffer
     assert await tm.get_token() == "opaque-2"
     assert login.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# API parity, Lane B (IMPLEMENTATION.md T1–T7)
+# ---------------------------------------------------------------------------
+
+import faostat_mcp.server as srv
+
+
+async def test_list_updates_calls_endpoint_and_caches():
+    rows = {"data": [{"DomainCode": "QCL", "Date_Update": "2026-01-01", "Update_Type": "Data", "Note": "x"}]}
+    with patch("faostat_mcp.server.faostat_get", return_value=rows) as get:
+        assert json.loads(await srv.faostat_list_updates("QCL")) == rows
+        assert json.loads(await srv.faostat_list_updates("QCL")) == rows
+    get.assert_called_once_with("/en/updates/QCL/")
+    with patch("faostat_mcp.server.faostat_get", side_effect=FAOSTATRateLimitError("429")):
+        assert json.loads(await srv.faostat_list_updates("RL"))["error"] == "FAOSTATRateLimitError"
+
+
+async def test_get_data_forwards_list_codes_and_isolates_cache():
+    with patch("faostat_mcp.server.faostat_get", return_value=[{"v": 1}]) as get:
+        await srv.faostat_get_data("TM", list_codes={"List4Codes": "5,6"})
+        await srv.faostat_get_data("TM", list_codes={"List4Codes": "7"})
+        await srv.faostat_get_data("TM", list_codes={"List4Codes": "5,6"})  # cache hit
+    assert get.call_count == 2
+    assert get.call_args_list[0].kwargs["params"]["List4Codes"] == "5,6"
+    err = json.loads(await srv.faostat_get_data("TM", list_codes={"area": "4"}))
+    assert err["error"] == "ValueError"
+
+
+async def test_get_data_server_csv_returns_raw_text():
+    with patch("faostat_mcp.server.faostat_get", return_value={"status": 200, "text": "a,b\n1,2\n"}) as get:
+        assert await srv.faostat_get_data("QCL", response_format="server_csv") == "a,b\n1,2\n"
+    assert get.call_args.kwargs["params"]["output_type"] == "csv"
+
+
+async def test_datasize_payload_new_params():
+    with patch("faostat_mcp.server.faostat_post", return_value={"data": [{"NoRecords": 3}]}) as post:
+        await srv.faostat_get_datasize("QCL", domain_codes="QCL, QV", null_values=True,
+                                       no_records=1, list_codes={"List1Codes": "4"})
+    payload = post.call_args.kwargs["json"]
+    assert payload == {"domain_code": "QCL", "domain_codes": ["QCL", "QV"], "null_values": True,
+                       "no_records": 1, "List1Codes": "4"}
+    with patch("faostat_mcp.server.faostat_post", return_value={}) as post:
+        await srv.faostat_get_datasize("QV", year="2020")
+    assert post.call_args.kwargs["json"] == {"domain_code": "QV", "year": "2020"}  # unchanged default
+
+
+async def test_dimensions_full_and_report_code():
+    with patch("faostat_mcp.server.faostat_get", return_value={"data": []}) as get:
+        await srv.faostat_get_dimensions("QCL")
+        await srv.faostat_get_dimensions("QCL", full=True, report_code="R1")
+    assert get.call_args_list[0].kwargs["params"] == {}
+    assert get.call_args_list[1].kwargs["params"] == {"full": True, "report_code": "R1"}
+
+
+async def test_codes_filters_bypass_full_code_table():
+    with patch("faostat_mcp.server.faostat_get", return_value={"data": [{"code": "4"}]}) as get:
+        await srv.faostat_get_codes("area", "QCL", show_lists=False, whitelist="4")
+        assert get.call_args.kwargs["params"] == {"show_lists": False, "whitelist": "4"}
+        assert caching_manager.get_data("_code_table", {"dimension_id": "area", "domain_code": "QCL", "lang": "en"}) is None
+        await srv.faostat_get_codes("area", "QCL")  # unfiltered → _code_table, no params
+        assert get.call_args.kwargs == {}
+
+
+async def test_rankings_rank_type_and_extra_params():
+    with patch("faostat_mcp.server.faostat_post", return_value=[]) as post:
+        await srv.faostat_get_rankings("QCL", "5510", "15", "2022", rank_type="asc", filter_list=1,
+                                       domain_codes="QCL", list_codes={"List1Codes": "5000>"})
+    payload = post.call_args.kwargs["json"]
+    assert payload["rank_type"] == "ASC" and payload["filter_list"] == 1
+    assert payload["domain_codes"] == ["QCL"] and payload["List1Codes"] == "5000>"
+    with patch("faostat_mcp.server.faostat_post", return_value=[]) as post:
+        await srv.faostat_get_rankings("QCL", "5510", "15", "2022", rank_type="DESC")
+    assert post.call_args.kwargs["json"]["rank_type"] == "DESC"
+    err = json.loads(await srv.faostat_get_rankings("QCL", "5510", "15", "2022", rank_type="up"))
+    assert err["error"] == "ValueError"
+
+
+async def test_discovery_filters():
+    with patch("faostat_mcp.server.faostat_get", return_value={"data": []}) as get:
+        await srv.faostat_list_groups(whitelist="Q")
+        assert get.call_args.kwargs["params"] == {"whitelist": "Q"}
+        await srv.faostat_list_domains("Q", blacklist="QV")
+        assert get.call_args.kwargs["params"] == {"blacklist": "QV"}
+        await srv.faostat_groups_and_domains(section="browse")
+        assert get.call_args.kwargs["params"] == {"section": "browse"}
+        await srv.faostat_groups_and_domains()
+        assert get.call_args.kwargs["params"] == {}
+    err = json.loads(await srv.faostat_groups_and_domains(section="nope"))
+    assert err["error"] == "ValueError"

@@ -243,16 +243,25 @@ async def faostat_setup(username: str, password: str) -> str:
 # Discovery: groups, domains, structure
 # ---------------------------------------------------------------------------
 
+def _set_params(**kwargs: Any) -> dict[str, Any]:
+    """Query params with the unset (None) ones dropped."""
+    return {k: v for k, v in kwargs.items() if v is not None}
+
+
 @_tool()
-async def faostat_list_groups(lang: str = DEFAULT_LANG) -> str:
-    """List all top-level FAOSTAT data groups (e.g. Production, Trade, Food Security). Use this to discover what categories of data are available."""
+async def faostat_list_groups(
+    lang: str = DEFAULT_LANG,
+    whitelist: str | None = None,
+    blacklist: str | None = None,
+) -> str:
+    """List all top-level FAOSTAT data groups (e.g. Production, Trade, Food Security). Use this to discover what categories of data are available. whitelist/blacklist: comma-separated group codes to keep/drop."""
     try:
         # Check memory Cache
-        arg_dict = {'lang':lang}
+        arg_dict = {'lang':lang, 'whitelist': whitelist, 'blacklist': blacklist}
         cached_val = caching_manager.get_data("faostat_list_groups", arg_dict)
         if cached_val:
             return json.dumps(cached_val)
-        result = await faostat_get(f"/{lang}/groups/")
+        result = await faostat_get(f"/{lang}/groups/", params=_set_params(whitelist=whitelist, blacklist=blacklist))
         # Save to memory Cache
         caching_manager.set_data("faostat_list_groups", arg_dict, result)
         return json.dumps(result)
@@ -261,14 +270,16 @@ async def faostat_list_groups(lang: str = DEFAULT_LANG) -> str:
 
 
 @_tool()
-async def faostat_groups_and_domains(lang: str = DEFAULT_LANG) -> str:
-    """Get the full hierarchical tree of all FAOSTAT groups and their domains. Use this for a complete overview of all available datasets."""
+async def faostat_groups_and_domains(lang: str = DEFAULT_LANG, section: str | None = None) -> str:
+    """Get the full hierarchical tree of all FAOSTAT groups and their domains. Use this for a complete overview of all available datasets. section: 'download', 'browse' or 'compare' limits the tree to that FAOSTAT website section."""
     try:
-        arg_dict = {'lang':lang}
+        if section is not None and section not in ("download", "browse", "compare"):
+            return json.dumps({"error": "ValueError", "message": "section must be 'download', 'browse' or 'compare'."})
+        arg_dict = {'lang':lang, 'section': section}
         cached_val = caching_manager.get_data("faostat_groups_and_domains", arg_dict)
         if cached_val:
             return json.dumps(cached_val)
-        result = await faostat_get(f"/{lang}/groupsanddomains")
+        result = await faostat_get(f"/{lang}/groupsanddomains", params=_set_params(section=section))
         caching_manager.set_data("faostat_groups_and_domains", arg_dict, result)
         return json.dumps(result)
     except (FAOSTATAuthError, FAOSTATRateLimitError, FAOSTATServerError) as exc:
@@ -276,14 +287,19 @@ async def faostat_groups_and_domains(lang: str = DEFAULT_LANG) -> str:
 
 
 @_tool()
-async def faostat_list_domains(group_code: str, lang: str = DEFAULT_LANG) -> str:
-    """List all datasets (domains) within a FAOSTAT group."""
+async def faostat_list_domains(
+    group_code: str,
+    lang: str = DEFAULT_LANG,
+    whitelist: str | None = None,
+    blacklist: str | None = None,
+) -> str:
+    """List all datasets (domains) within a FAOSTAT group. whitelist/blacklist: comma-separated domain codes to keep/drop."""
     try:
-        arg_dict = {'group_code':group_code,'lang':lang}
+        arg_dict = {'group_code':group_code,'lang':lang, 'whitelist': whitelist, 'blacklist': blacklist}
         cached_val = caching_manager.get_data("faostat_list_domains", arg_dict)
         if cached_val:
             return json.dumps(cached_val)
-        result = await faostat_get(f"/{lang}/domains/{group_code}/")
+        result = await faostat_get(f"/{lang}/domains/{group_code}/", params=_set_params(whitelist=whitelist, blacklist=blacklist))
         caching_manager.set_data("faostat_list_domains", arg_dict, result)
         return json.dumps(result)
     except (FAOSTATAuthError, FAOSTATRateLimitError, FAOSTATServerError) as exc:
@@ -291,14 +307,20 @@ async def faostat_list_domains(group_code: str, lang: str = DEFAULT_LANG) -> str
 
 
 @_tool()
-async def faostat_get_dimensions(domain_code: str, lang: str = DEFAULT_LANG) -> str:
-    """Get the structure of a domain — what dimensions (filters) are available, such as area (country), item (commodity), element (measure), and year."""
+async def faostat_get_dimensions(
+    domain_code: str,
+    lang: str = DEFAULT_LANG,
+    full: bool = False,
+    report_code: str | None = None,
+) -> str:
+    """Get the structure of a domain — what dimensions (filters) are available, such as area (country), item (commodity), element (measure), and year. full=True adds subdimensions, coding systems and each dimension's query parameter name (e.g. List4Codes, for list_codes in faostat_get_data)."""
     try:
-        arg_dict = {'domain_code': domain_code, 'lang': lang}
+        arg_dict = {'domain_code': domain_code, 'lang': lang, 'full': full, 'report_code': report_code}
         cached_val = caching_manager.get_data("faostat_get_dimensions", arg_dict)
         if cached_val:
             return json.dumps(cached_val)
-        result = await faostat_get(f"/{lang}/dimensions/{domain_code}/")
+        params = _set_params(full=full or None, report_code=report_code)
+        result = await faostat_get(f"/{lang}/dimensions/{domain_code}/", params=params)
         caching_manager.set_data("faostat_get_dimensions", arg_dict, result)
         return json.dumps(result)
     except (FAOSTATAuthError, FAOSTATRateLimitError, FAOSTATServerError) as exc:
@@ -315,19 +337,31 @@ async def faostat_get_codes(
     domain_code: str,
     lang: str = DEFAULT_LANG,
     limit: int = 0,
+    show_lists: bool = True,
+    whitelist: str | None = None,
+    blacklist: str | None = None,
+    report_code: str | None = None,
 ) -> str:
-    """Browse domain FILTER codes. Prefer faostat_search_codes for named lookups. Element filter codes differ from display codes (QCL: Production filter 2510, display 5510). limit=0 returns all codes."""
+    """Browse domain FILTER codes. Prefer faostat_search_codes for named lookups. Element filter codes differ from display codes (QCL: Production filter 2510, display 5510). limit=0 returns all codes. show_lists=False drops aggregate list codes (e.g. '> (List)'); whitelist/blacklist: comma-separated codes to keep/drop."""
     try:
         arg_dict = {
             'dimension_id': dimension_id,
             'domain_code': domain_code,
             'lang': lang,
             'limit': limit,
+            'show_lists': show_lists,
+            'whitelist': whitelist,
+            'blacklist': blacklist,
+            'report_code': report_code,
             }
         cached_val = caching_manager.get_data("faostat_get_codes", arg_dict)
         if cached_val:
             return json.dumps(cached_val)
-        result = await _code_table(dimension_id, domain_code, lang)
+        params = _set_params(show_lists=None if show_lists else False,
+                             whitelist=whitelist, blacklist=blacklist, report_code=report_code)
+        # Filtered tables bypass _code_table, which must stay complete for validation/search.
+        result = (await faostat_get(f"/{lang}/codes/{dimension_id}/{domain_code}", params=params)
+                  if params else await _code_table(dimension_id, domain_code, lang))
         codes_list = result.get("data", result) if isinstance(result, dict) else result
         if limit > 0 and isinstance(codes_list, list) and len(codes_list) > limit:
             truncated = {
@@ -506,6 +540,21 @@ async def _unknown_codes(domain_code: str, lang: str, **dims: str | None) -> str
     })
 
 
+_LIST_CODES_KEYS = {f"List{i}Codes" for i in range(1, 10)}
+
+
+def _bad_list_codes(list_codes: dict[str, str] | None) -> str | None:
+    """ValueError JSON if list_codes has a key other than List1Codes–List9Codes."""
+    bad = sorted(set(list_codes or {}) - _LIST_CODES_KEYS)
+    if not bad:
+        return None
+    return json.dumps({
+        "error": "ValueError",
+        "message": f"Unknown list_codes keys {bad}; use List1Codes–List9Codes "
+                   "(see faostat_get_dimensions with full=True for which dimension each one filters).",
+    })
+
+
 # ---------------------------------------------------------------------------
 # Data retrieval
 # ---------------------------------------------------------------------------
@@ -529,15 +578,20 @@ async def faostat_get_data(
     limit: int = 50,
     response_format: str = "compact",
     fields: str | None = None,
+    list_codes: dict[str, str] | None = None,
 ) -> str:
-    """Fetch domain data. Resolve filter codes with faostat_search_codes first. Element FILTER codes differ from display codes (QCL Production: filter 2510, display 5510). Filter large queries by area/item/year; check datasize when unsure. Prefer response_format="compact" and fields to save tokens; objects and csv are supported. limit=50; 0 returns all rows. Preserve units when selecting fields."""
+    """Fetch domain data. Resolve filter codes with faostat_search_codes first. Element FILTER codes differ from display codes (QCL Production: filter 2510, display 5510). Filter large queries by area/item/year; check datasize when unsure. Prefer response_format="compact" and fields to save tokens; objects and csv are supported; "server_csv" returns FAOSTAT's own CSV unchanged (limit and fields are ignored). list_codes filters other dimensions, e.g. {"List4Codes": "5,6"}; faostat_get_dimensions(full=True) shows which ListNCodes a dimension uses. limit=50; 0 returns all rows. Preserve units when selecting fields."""
     try:
         # Validate response_format
-        if limit < 0 or response_format not in ("objects", "compact", "csv"):
+        if limit < 0 or response_format not in ("objects", "compact", "csv", "server_csv"):
             return json.dumps({
                 "error": "ValueError",
-                "message": "Use a nonnegative limit and response_format 'objects', 'compact', or 'csv'.",
+                "message": "Use a nonnegative limit and response_format 'objects', 'compact', 'csv' or 'server_csv'.",
             })
+        error = _bad_list_codes(list_codes)
+        if error:
+            return error
+        server_csv = response_format == "server_csv"
 
         arg_dict = {
             'domain_code': domain_code,
@@ -554,13 +608,16 @@ async def faostat_get_data(
             'show_unit': show_unit,
             'show_flags': show_flags,
             'null_values': null_values,
+            'list_codes': list_codes,
+            'server_csv': server_csv,
         }
         params: dict[str, Any] = {
             "show_codes": show_codes,
             "show_unit": show_unit,
             "show_flags": show_flags,
             "null_values": null_values,
-            "output_type": "objects",
+            "output_type": "csv" if server_csv else "objects",
+            **(list_codes or {}),
         }
         for key, val in [
             ("area", area), ("element", element), ("item", item), ("year", year),
@@ -577,6 +634,10 @@ async def faostat_get_data(
                 return error
             result = await faostat_get(f"/{lang}/data/{domain_code}/", params=params)
             caching_manager.set_data("faostat_get_data_raw", arg_dict, result)
+
+        if server_csv:
+            # faostat_get wraps a non-JSON body as {"status", "text"}
+            return result["text"] if isinstance(result, dict) and "text" in result else json.dumps(result)
 
         # Extract data rows and optional envelope
         truncated_meta: dict[str, Any] | None = None
@@ -643,11 +704,18 @@ async def faostat_get_datasize(
     element_cs: str | None = None,
     item_cs: str | None = None,
     year_cs: str | None = None,
+    list_codes: dict[str, str] | None = None,
+    domain_codes: str | None = None,
+    null_values: bool | None = None,
+    no_records: int | None = None,
 ) -> str:
-    """Estimate the number of rows a data query will return BEFORE fetching. Use this to check if a query is too large before calling faostat_get_data. Accepts the same filter parameters as faostat_get_data."""
+    """Estimate the number of rows a data query will return BEFORE fetching. Use this to check if a query is too large before calling faostat_get_data. Accepts the same filter parameters as faostat_get_data (incl. list_codes). domain_codes: comma-separated domains to size together; null_values and no_records are passed to the API as-is."""
     try:
+        error = _bad_list_codes(list_codes)
+        if error:
+            return error
         arg_dict = {
-            'domain_code': domain_code, 
+            'domain_code': domain_code,
             'lang': lang,
             'area': area,
             'element': element,
@@ -657,6 +725,10 @@ async def faostat_get_datasize(
             'element_cs': element_cs,
             'item_cs': item_cs,
             'year_cs': year_cs,
+            'list_codes': list_codes,
+            'domain_codes': domain_codes,
+            'null_values': null_values,
+            'no_records': no_records,
             }
 
         cached_val = caching_manager.get_data("faostat_get_datasize", arg_dict)
@@ -665,11 +737,14 @@ async def faostat_get_datasize(
         error = await _unknown_codes(domain_code, lang, area=area, element=element, item=item)
         if error:
             return error
-        payload: dict[str, Any] = {"domain_code": domain_code}
+        payload: dict[str, Any] = {"domain_code": domain_code, **(list_codes or {})}
+        if domain_codes:
+            payload["domain_codes"] = [c.strip() for c in domain_codes.split(",") if c.strip()]
         for key, val in [
             ("area", area), ("element", element), ("item", item), ("year", year),
             ("area_cs", area_cs), ("element_cs", element_cs),
             ("item_cs", item_cs), ("year_cs", year_cs),
+            ("null_values", null_values), ("no_records", no_records),
         ]:
             if val is not None:
                 payload[key] = val
@@ -946,6 +1021,21 @@ async def faostat_list_documents(domain_code: str, lang: str = DEFAULT_LANG) -> 
         return json.dumps({"error": type(exc).__name__, "message": str(exc)})
 
 
+@_tool()
+async def faostat_list_updates(domain_code: str, lang: str = DEFAULT_LANG) -> str:
+    """List a domain's update history (date, update type, note): when it was last revised and what changed."""
+    try:
+        arg_dict = {'domain_code': domain_code, 'lang': lang}
+        cached_val = caching_manager.get_data("faostat_list_updates", arg_dict)
+        if cached_val:
+            return json.dumps(cached_val)
+        result = await faostat_get(f"/{lang}/updates/{domain_code}/")
+        caching_manager.set_data("faostat_list_updates", arg_dict, result)
+        return json.dumps(result)
+    except (FAOSTATAuthError, FAOSTATRateLimitError, FAOSTATServerError) as exc:
+        return json.dumps({"error": type(exc).__name__, "message": str(exc)})
+
+
 # ---------------------------------------------------------------------------
 # Rankings
 # ---------------------------------------------------------------------------
@@ -959,14 +1049,25 @@ async def faostat_get_rankings(
     lang: str = DEFAULT_LANG,
     limit: int = 10,
     response_format: str = "compact",
+    rank_type: str | None = None,
+    filter_list: int | None = None,
+    domain_codes: str | None = None,
+    list_codes: dict[str, str] | None = None,
 ) -> str:
-    """Rank countries by a domain item/element/year. element_code is a DISPLAY code (QCL Production: 5510), unlike get_data filter code 2510. limit=10. response_format defaults to compact; objects and csv are supported."""
+    """Rank countries by a domain item/element/year. element_code is a DISPLAY code (QCL Production: 5510), unlike get_data filter code 2510. limit=10. response_format defaults to compact; objects and csv are supported. rank_type 'DESC' (largest first) or 'ASC' (smallest first); filter_list, domain_codes (comma-separated) and list_codes ({"List1Codes": ...}) are passed to the API as-is."""
     try:
         if response_format not in ("objects", "compact", "csv"):
             return json.dumps({
                 "error": "ValueError",
                 "message": f"Invalid response_format '{response_format}'. Use 'objects', 'compact', or 'csv'.",
             })
+        if rank_type is not None:
+            rank_type = rank_type.upper()
+            if rank_type not in ("ASC", "DESC"):
+                return json.dumps({"error": "ValueError", "message": "rank_type must be 'ASC' or 'DESC'."})
+        error = _bad_list_codes(list_codes)
+        if error:
+            return error
 
         arg_dict = {
             'domain_code': domain_code,
@@ -975,6 +1076,10 @@ async def faostat_get_rankings(
             'year': year,
             'lang': lang,
             'limit': limit,
+            'rank_type': rank_type,
+            'filter_list': filter_list,
+            'domain_codes': domain_codes,
+            'list_codes': list_codes,
         }
         cached_val = caching_manager.get_data("faostat_get_rankings", arg_dict)
         if cached_val is not None:
@@ -986,7 +1091,11 @@ async def faostat_get_rankings(
             "item_code": item_code,
             "year": year,
             "limit": limit,
+            **_set_params(rank_type=rank_type, filter_list=filter_list),
+            **(list_codes or {}),
         }
+        if domain_codes:
+            payload["domain_codes"] = [c.strip() for c in domain_codes.split(",") if c.strip()]
         result = await faostat_post(f"/{lang}/rankings/", json=payload)
         caching_manager.set_data("faostat_get_rankings", arg_dict, result)
 

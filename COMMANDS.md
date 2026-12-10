@@ -59,7 +59,7 @@ Claude Code gets a user-scope server (`claude mcp add -s user`); Claude Desktop 
 | `fs list-groups` | top-level groups (Production, Trade, Food Security, …) |
 | `fs groups-and-domains` | full tree of groups and their domains |
 | `fs list-domains GROUP_CODE` | domains (datasets) in a group, e.g. `fs list-domains Q` |
-| `fs get-dimensions DOMAIN_CODE` | the filters a domain has (area, element, item, year, …) |
+| `fs get-dimensions DOMAIN_CODE [--full]` | the filters a domain has (area, element, item, year, …); `--full` adds each one's `ListNCodes` name for `--list-codes` |
 | `fs search-codes DOMAIN_CODE DIMENSION_ID QUERY [--limit 25]` | find filter codes by name; says whether the match is unique |
 | `fs get-codes DIMENSION_ID DOMAIN_CODE [--limit 0]` | all filter codes of a dimension (`0` = all). Note the order: dimension first. |
 | `fs resolve-name KIND NAME` | find a definition by name when the domain is unknown; `KIND`: `region`, `country`, `indicator` |
@@ -116,6 +116,7 @@ fs get-data QCL --area 114,79 --item 15 --element 2510 --year 2022,2023 \
 | `fs get-metadata DOMAIN_CODE` | methodology, sources, coverage, limitations |
 | `fs get-metadata-print DOMAIN_CODE` | the same, simplified |
 | `fs list-documents DOMAIN_CODE` | methodology papers, questionnaires |
+| `fs list-updates DOMAIN_CODE` | update history of a domain (date, type, note) |
 
 ## Reports
 

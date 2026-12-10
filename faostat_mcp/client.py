@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 BASE_URL = os.getenv("FAOSTAT_BASE_URL", "https://faostatservices.fao.org/api/v1")
 DEFAULT_LANG = os.getenv("FAOSTAT_DEFAULT_LANG", "en")
+DEFAULT_DATASOURCE = os.getenv("FAOSTAT_DATASOURCE", "").strip()
 
 _DEFAULT_PARAMS = {"caching": "true"}
 
@@ -344,7 +345,14 @@ def _is_token_expired(token: str, buffer_seconds: int = 60) -> bool:
 
 
 class TokenManager:
-    """Manages JWT tokens with automatic refresh via the FAOSTAT /auth/login endpoint."""
+    """Manages JWT tokens with automatic refresh via the FAOSTAT /auth/login endpoint.
+
+    Note: /auth/login returns a Cognito RefreshToken, which is captured for
+    inspection, but faostatservices.fao.org/api/v1 exposes no /auth/refresh
+    route (CloudFront rejects unauthenticated non-login paths and /auth/login
+    requires username + password). Token renewal therefore re-authenticates
+    via /auth/login.
+    """
 
     def __init__(
         self,
@@ -352,17 +360,24 @@ class TokenManager:
         token: str = "",
         username: str = "",
         password: str = "",
+        refresh_token: str = "",
     ):
         self._base_url = base_url.rstrip("/")
         self._token = token
         self._username = username
         self._password = password
+        self._refresh_token = refresh_token
         self._expires_at = 0.0  # from /auth/login ExpiresIn; 0 = unknown, rely on JWT exp
         self._lock = asyncio.Lock()
 
     @property
     def has_credentials(self) -> bool:
         return bool(self._username and self._password)
+
+    @property
+    def refresh_token(self) -> str:
+        """Most recent RefreshToken returned by /auth/login, if any."""
+        return self._refresh_token
 
     def _token_valid(self) -> bool:
         if not self._token or _is_token_expired(self._token):
@@ -387,8 +402,11 @@ class TokenManager:
                 )
             resp.raise_for_status()
             data = resp.json()
-            access_token = data["AuthenticationResult"]["AccessToken"]
-            expires_in = data["AuthenticationResult"].get("ExpiresIn")
+            auth_result = data["AuthenticationResult"]
+            access_token = auth_result["AccessToken"]
+            if auth_result.get("RefreshToken"):
+                self._refresh_token = auth_result["RefreshToken"]
+            expires_in = auth_result.get("ExpiresIn")
             self._expires_at = time.time() + float(expires_in) if expires_in else 0.0
             logger.info("Login successful — new token expires in %s seconds.", expires_in)
             return access_token
@@ -589,30 +607,53 @@ def _retry_on_transient(retry_state) -> bool:
     return False
 
 
+def _build_params(
+    params: dict[str, Any] | None = None,
+    datasource: str | None = None,
+) -> dict[str, Any]:
+    """Merge default query params with per-call params and optional datasource."""
+    merged: dict[str, Any] = dict(_DEFAULT_PARAMS)
+    if params:
+        merged.update(params)
+
+    explicit_ds = datasource.strip() if isinstance(datasource, str) else ""
+    if explicit_ds:
+        merged["datasource"] = explicit_ds
+    elif "datasource" not in merged:
+        env_ds = os.getenv("FAOSTAT_DATASOURCE", DEFAULT_DATASOURCE).strip()
+        if env_ds:
+            merged["datasource"] = env_ds
+    return merged
+
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=1, max=10),
     retry=_retry_on_transient,
     reraise=True,
 )
-async def faostat_get(path: str, params: dict[str, Any] | None = None) -> Any:
+async def faostat_get(
+    path: str,
+    params: dict[str, Any] | None = None,
+    datasource: str | None = None,
+) -> Any:
     """Rate-limited GET request to the FAOSTAT API."""
     await _throttle()
     tm = _get_token_manager()
+    merged_params = _build_params(params, datasource)
     async with httpx.AsyncClient(
         base_url=BASE_URL.rstrip("/"),
         headers=await get_headers(),
-        params=_DEFAULT_PARAMS,
         timeout=60.0,
     ) as client:
-        response = await client.get(path, params=params)
+        response = await client.get(path, params=merged_params)
         # Auto-refresh on 401/403 and retry once. The API answers 403
         # "Authentication Failed" for a revoked token that is not yet expired.
         if response.status_code in (401, 403) and tm.has_credentials:
             logger.info("Got %s — refreshing token and retrying …", response.status_code)
             await tm.force_refresh()
             response = await client.get(
-                path, params=params, headers=await get_headers(),
+                path, params=merged_params, headers=await get_headers(),
             )
         _raise_for_status(response)
         if not response.content:
@@ -630,24 +671,29 @@ async def faostat_get(path: str, params: dict[str, Any] | None = None) -> Any:
     retry=_retry_on_transient,
     reraise=True,
 )
-async def faostat_post(path: str, json: Any = None, params: dict[str, Any] | None = None) -> Any:
+async def faostat_post(
+    path: str,
+    json: Any = None,
+    params: dict[str, Any] | None = None,
+    datasource: str | None = None,
+) -> Any:
     """Rate-limited POST request to the FAOSTAT API."""
     await _throttle()
     tm = _get_token_manager()
+    merged_params = _build_params(params, datasource)
     async with httpx.AsyncClient(
         base_url=BASE_URL.rstrip("/"),
         headers=await get_headers(),
-        params=_DEFAULT_PARAMS,
         timeout=60.0,
     ) as client:
-        response = await client.post(path, json=json, params=params)
+        response = await client.post(path, json=json, params=merged_params)
         # Auto-refresh on 401/403 and retry once. The API answers 403
         # "Authentication Failed" for a revoked token that is not yet expired.
         if response.status_code in (401, 403) and tm.has_credentials:
             logger.info("Got %s — refreshing token and retrying …", response.status_code)
             await tm.force_refresh()
             response = await client.post(
-                path, json=json, params=params, headers=await get_headers(),
+                path, json=json, params=merged_params, headers=await get_headers(),
             )
         _raise_for_status(response)
         if not response.content:

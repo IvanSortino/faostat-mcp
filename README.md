@@ -278,6 +278,7 @@ Your AI assistant will automatically:
 | `faostat_get_report_headers` | Report column headers |
 | `faostat_list_bulk_downloads` | Bulk download file listing |
 | `faostat_list_documents` | Related documents |
+| `faostat_list_updates` | Domain update history |
 
 ### Authentication
 
