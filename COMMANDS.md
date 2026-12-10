@@ -22,7 +22,7 @@ also a CLI command: `faostat_get_data` → `fs get-data`. Run `fs <command> --he
 |---|---|
 | `FS_HOME` | where the Python venv goes (default `~/.local/share/fs-cli`) |
 | `FS_INSTALL_DIR` | where the `fs` link goes (default: first writable of `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`) |
-| `FS_MCP_AGENTS` | `none` (CLI only), `claude-code`, `claude-desktop`, a comma list, or `all` detected (default) |
+| `FS_MCP_AGENTS` | skips the agent question: `none` (CLI only), `claude-code`, `claude-desktop`, a comma list, or `all`. Unset: a terminal shows a menu of the agents found (numbers, `a` = all, `n` = none; Enter = all); a non-interactive run registers all found. |
 | `PYTHON` | Python 3.10+ interpreter used to build the venv (default `python3`) |
 | `NO_COLOR` | plain output |
 
@@ -47,6 +47,7 @@ Credentials are looked up in this order: `FAOSTAT_API_TOKEN` (static, no renewal
 |---|---|
 | `fs mcp` | runs the MCP server on stdio (what the AI agents start) |
 | `fs mcp install [--agent ID] [--command PATH]` | registers `faostat` → `<PATH> mcp` in the agents. `ID`: `claude-code`, `claude-desktop`, a comma list, or `all` detected (default). `PATH` defaults to `fs` on PATH. |
+| `fs mcp list [--command PATH]` | agents on this machine and their status: `registered`, `not set up`, or `runs <other command>` (tab-separated) |
 
 Claude Code gets a user-scope server (`claude mcp add -s user`); Claude Desktop gets an entry in
 `claude_desktop_config.json` (restart Claude Desktop afterwards). Other servers in those configs are kept.

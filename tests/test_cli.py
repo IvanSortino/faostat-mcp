@@ -95,6 +95,21 @@ def test_mcp_install_desktop_keeps_other_servers(tmp_path, monkeypatch):
     assert data["mcpServers"]["sws"]["command"] == "sws" and data["other"] == 1
 
 
+def test_mcp_list_reports_status(monkeypatch, capsys):
+    monkeypatch.setattr(agents_module, "agents", lambda: [
+        agents_module.Agent("claude-code", "Claude Code", True, None),
+        agents_module.Agent("claude-desktop", "Claude Desktop", True, ["/bin/fs", "mcp"]),
+        agents_module.Agent("other", "Other", False, None),  # not installed, no entry: hidden
+        agents_module.Agent("old", "Old", False, ["uvx", "faostat-mcp"]),
+    ])
+    assert cli.main(["mcp", "list", "--command", "/bin/fs"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "claude-code\tClaude Code\tnot set up",
+        "claude-desktop\tClaude Desktop\tregistered",
+        "old\tOld\truns uvx faostat-mcp",
+    ]
+
+
 @pytest.mark.parametrize("argv", [["--version"], ["doctor", "--help"], ["mcp", "install", "--help"]])
 def test_builtin_commands_skip_server_import(argv):
     code = (

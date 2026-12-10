@@ -125,6 +125,19 @@ def _mcp_install(args: argparse.Namespace) -> int:
     return rc
 
 
+def _mcp_list(args: argparse.Namespace) -> int:
+    """One tab-separated line per agent that is installed or has a faostat entry: id, name, status."""
+    from .agents import agents
+    for a in agents():
+        if a.command is None and not a.detected:
+            continue
+        status = ("not set up" if a.command is None else
+                  "registered" if a.command == [args.command, "mcp"] else
+                  f"runs {' '.join(a.command)}")
+        print(f"{a.id}\t{a.name}\t{status}")
+    return 0
+
+
 def build_parser(tools) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="fs", description="FAOSTAT from the command line, and as an MCP server (`fs mcp`).")
     p.add_argument("--version", action="version", version=f"fs {__version__}")
@@ -142,11 +155,14 @@ def build_parser(tools) -> argparse.ArgumentParser:
     sp = sub.add_parser("mcp", help="run the MCP server on stdio (`fs mcp install` registers it with agents)")
     sp.set_defaults(run=_mcp_serve)
     mcp_sub = sp.add_subparsers(metavar="<action>")
+    fs_path = shutil.which("fs") or os.path.abspath(sys.argv[0])
     ip = mcp_sub.add_parser("install", help="register `fs mcp` with Claude Code / Claude Desktop")
     ip.add_argument("--agent", default="all", help="claude-code, claude-desktop, a comma list, or all detected (default)")
-    ip.add_argument("--command", default=shutil.which("fs") or os.path.abspath(sys.argv[0]),
-                    help="the fs executable the agents run (default: fs on PATH)")
+    ip.add_argument("--command", default=fs_path, help="the fs executable the agents run (default: fs on PATH)")
     ip.set_defaults(run=_mcp_install)
+    lp = mcp_sub.add_parser("list", help="agents found on this machine and their faostat status (tab-separated)")
+    lp.add_argument("--command", default=fs_path, help="the fs executable expected in the agents (default: fs on PATH)")
+    lp.set_defaults(run=_mcp_list)
 
     for tool in tools:
         if tool.name not in _HIDDEN_TOOLS:

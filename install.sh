@@ -3,7 +3,8 @@
 #   ./install.sh
 # Python venv: $FS_HOME/venv (default ~/.local/share/fs-cli/venv).
 # Link dir: $FS_INSTALL_DIR, else the first writable of /opt/homebrew/bin, /usr/local/bin, ~/.local/bin.
-# AI agents: FS_MCP_AGENTS=none (CLI only), claude-code,claude-desktop, or all detected (default).
+# AI agents: in a terminal you are asked which ones get the MCP server; without one, all detected.
+#   FS_MCP_AGENTS=none (CLI only), claude-code, claude-desktop, a comma list, or all: no question.
 # NO_COLOR=1 disables colours. pip output goes to a log, shown only when a step fails.
 set -eu
 cd "$(dirname "$0")"
@@ -110,9 +111,47 @@ case ":$PATH:" in
 esac
 
 # ── 5. MCP agents ─────────────────────────────────────────────────────────────
-agents="${FS_MCP_AGENTS:-all}"
+# FS_MCP_AGENTS wins; otherwise a terminal gets a menu, and a non-interactive run takes all detected.
+agents="${FS_MCP_AGENTS:-}"
+skip_reason="FS_MCP_AGENTS=none"
+list=$("$dest/fs" mcp list --command "$dest/fs" 2>>"$log") || list=''
+if [ -z "$agents" ] && [ -z "$list" ]; then
+  agents=none skip_reason="no Claude Code or Claude Desktop found; later: fs mcp install --agent <id>"
+elif [ -z "$agents" ] && [ -t 0 ]; then
+  tab=$(printf '\t')
+  count=$(printf '%s\n' "$list" | wc -l | tr -d ' ')
+  printf '  %s?%s %-15s %s\n' "$B" "$X" "MCP agents" "which agents should run the faostat MCP server?"
+  i=0
+  printf '%s\n' "$list" | while IFS="$tab" read -r _id name status; do
+    i=$((i + 1))
+    case "$status" in registered) status="${G}$status${X}" ;; *) status="${D}$status${X}" ;; esac
+    printf '      %s%s%s  %-15s %s\n' "$B" "$i" "$X" "$name" "$status"
+  done
+  while :; do
+    printf '    numbers (e.g. 1 2), %sa%s = all, %sn%s = none [a]: ' "$B" "$X" "$B" "$X"
+    read -r answer || { answer=n; echo; } # EOF (Ctrl-D): register nothing
+    case "$answer" in
+      '' | a | A | all) agents=all; break ;;
+      n | N | none) agents=none skip_reason="none chosen; later: fs mcp install"; break ;;
+    esac
+    agents='' valid=1
+    for n in $(printf '%s' "$answer" | tr ',' ' '); do
+      case "$n" in *[!0-9]* | '') valid='' ;; esac
+      if [ -n "$valid" ] && [ "$n" -ge 1 ] && [ "$n" -le "$count" ]; then
+        agents="$agents${agents:+,}$(printf '%s\n' "$list" | sed -n "${n}p" | cut -f1)"
+      else
+        valid=''
+      fi
+    done
+    [ -n "$valid" ] && [ -n "$agents" ] && break
+    printf '    %s!%s enter numbers from 1 to %s, a or n\n' "$Y" "$X" "$count"
+  done
+else
+  agents="${agents:-all}"
+fi
+
 if [ "$agents" = none ]; then
-  skip "MCP agents" "skipped (FS_MCP_AGENTS=none)"
+  skip "MCP agents" "skipped ($skip_reason)"
 else
   pending "MCP agents" "registering…"
   errs="$log.mcp"
